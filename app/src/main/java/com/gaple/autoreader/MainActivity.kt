@@ -1,0 +1,2060 @@
+package com.gaple.autoreader
+
+import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.Activity
+import android.app.Dialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var etRoomCode: EditText
+    private lateinit var etServerUrl: EditText
+    private lateinit var rgRole: RadioGroup
+    private lateinit var rbP1: RadioButton
+    private lateinit var rbP2: RadioButton
+    private lateinit var rbP3: RadioButton
+    private lateinit var cbAutoTap: CheckBox
+    private lateinit var tvAuthBadge: TextView
+    private lateinit var tvAccBadge: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var btnStart: Button
+    private lateinit var btnStop: Button
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val msg = intent?.getStringExtra(GapleScreenService.EXTRA_STATUS_MSG) ?: return
+            tvStatus.text = msg
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        ensureOverlayThenCapture()
+    }
+
+    private val overlayPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        requestScreenCapture()
+    }
+
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val room = currentRoomCode()
+            val serverUrl = currentServerUrl()
+            val slot = selectedRole()
+            val autoTap = cbAutoTap.isChecked
+
+            savePrefs(room, slot, serverUrl, autoTap)
+
+            val svcIntent = Intent(this, GapleScreenService::class.java).apply {
+                action = GapleScreenService.ACTION_START
+                putExtra(GapleScreenService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(GapleScreenService.EXTRA_RESULT_DATA, result.data)
+                putExtra(GapleScreenService.EXTRA_ROOM_CODE, room)
+                putExtra(GapleScreenService.EXTRA_SLOT, slot)
+                putExtra(GapleScreenService.EXTRA_SERVER_URL, serverUrl)
+                putExtra(GapleScreenService.EXTRA_AUTO_TAP, autoTap)
+            }
+            ContextCompat.startForegroundService(this, svcIntent)
+            val tapLabel = if (autoTap) "Auto-Tap ON" else "Pantau Saja"
+            tvStatus.text = "Aktif Gaple (${slot.uppercase()} · Kamar $room · $tapLabel). Buka aplikasi Gaple sekarang!"
+        } else {
+            Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun currentRoomCode(): String =
+        etRoomCode.text.toString().trim().uppercase()
+            .replace(Regex("[^A-Z0-9]"), "").ifEmpty { "7788" }
+
+    private fun currentServerUrl(): String =
+        etServerUrl.text.toString().trim()
+            .trimEnd('/').ifEmpty { GapleScreenService.DEFAULT_BASE_URL }
+
+    private fun selectedRole(): String = when (rgRole.checkedRadioButtonId) {
+        rbP2.id -> "p2"
+        rbP3.id -> "p3"
+        else -> "p1"
+    }
+
+    private fun savePrefs(room: String, role: String, serverUrl: String, autoTap: Boolean) {
+        getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE).edit()
+            .putString("room", room)
+            .putString("slot", role)
+            .putString("serverUrl", serverUrl)
+            .putBoolean("autoTap", autoTap)
+            .apply()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D111A"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(28))
+        }
+        scroll.addView(root)
+
+        fun label(text: String, topMarginDp: Int = 14): TextView = TextView(this).apply {
+            this.text = text
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(topMarginDp)
+            layoutParams = lp
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Gaple Auto 2–3 HP · v1.0"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "Otomatis baca kartu tim (2 atau 3 akun), hitung tekan lawan, & Tap Otomatis tanpa sentuh!"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        })
+
+        root.addView(label("Kode Kamar (sama di 2 atau 3 HP tim):", 16))
+        etRoomCode = EditText(this).apply {
+            setText("7788")
+            hint = "Contoh: 7788"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#171E2E"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            filters = arrayOf(InputFilter.LengthFilter(8))
+        }
+        root.addView(etRoomCode)
+
+        root.addView(label("Pilih Akun HP ini (bisa 2 HP: P1+P2, atau 3 HP: P1+P2+P3):"))
+        rbP1 = RadioButton(this).apply { id = View.generateViewId(); text = "P1"; setTextColor(Color.WHITE) }
+        rbP2 = RadioButton(this).apply { id = View.generateViewId(); text = "P2"; setTextColor(Color.WHITE) }
+        rbP3 = RadioButton(this).apply { id = View.generateViewId(); text = "P3 (Opsional)"; setTextColor(Color.parseColor("#93C5FD")) }
+        rgRole = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rbP1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbP2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbP3, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f))
+        }
+        root.addView(rgRole)
+
+        cbAutoTap = CheckBox(this).apply {
+            text = "Aktifkan Auto-Tap Otomatis (Main sendiri saat giliran)"
+            isChecked = true
+            setTextColor(Color.parseColor("#34D399"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(cbAutoTap)
+
+        root.addView(label("URL Server Sinkron:"))
+        etServerUrl = EditText(this).apply {
+            setText(GapleScreenService.DEFAULT_BASE_URL)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#171E2E"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        root.addView(etServerUrl)
+
+        tvAuthBadge = TextView(this).apply {
+            text = "Sesi Server: Cek..."
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(tvAuthBadge)
+
+        tvAccBadge = TextView(this).apply {
+            text = "Izin Auto-Tap: Belum aktif"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(6)
+            layoutParams = lp
+        }
+        root.addView(tvAccBadge)
+
+        val btnLogin = Button(this).apply {
+            text = "1. LOGIN SERVER (WAJIB SEKALI)"
+            setBackgroundColor(Color.parseColor("#F59E0B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnLogin)
+
+        val btnAccessibility = Button(this).apply {
+            text = "2. AKTIFKAN AUTO-TAP (AKSESIBILITAS)"
+            setBackgroundColor(Color.parseColor("#38BDF8"))
+            setTextColor(Color.parseColor("#082F49"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnAccessibility)
+
+        btnStart = Button(this).apply {
+            text = "3. MULAI SIAGA GAPLE"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnStart)
+
+        btnStop = Button(this).apply {
+            text = "BERHENTI"
+            setBackgroundColor(Color.parseColor("#EF4444"))
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnStop)
+
+        tvStatus = TextView(this).apply {
+            text = "Tips Android 13+: Jika izin Aksesibilitas 'Gaple Auto 2-3HP' abu-abu, buka Info Aplikasi APK ini → titik tiga kanan atas → Izinkan setelan terbatas."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12.5f
+            setBackgroundColor(Color.parseColor("#171E2E"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(14)
+            layoutParams = lp
+        }
+        root.addView(tvStatus)
+
+        setContentView(scroll)
+
+        val prefs = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
+        prefs.getString("room", null)?.let { etRoomCode.setText(it) }
+        prefs.getString("serverUrl", null)?.let { etServerUrl.setText(it) }
+        when (prefs.getString("slot", "p1")) {
+            "p2" -> rgRole.check(rbP2.id)
+            "p3" -> rgRole.check(rbP3.id)
+            else -> rgRole.check(rbP1.id)
+        }
+        cbAutoTap.isChecked = prefs.getBoolean("autoTap", true)
+
+        btnLogin.setOnClickListener { openLoginDialog() }
+        btnAccessibility.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(this, "Cari 'Gaple Auto 2-3HP' lalu aktifkan", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Buka Setelan → Aksesibilitas → Gaple Auto 2-3HP", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnStart.setOnClickListener {
+            val room = currentRoomCode()
+            val role = selectedRole()
+            val serverUrl = currentServerUrl()
+            val autoTap = cbAutoTap.isChecked
+            savePrefs(room, role, serverUrl, autoTap)
+
+            if (autoTap && !GapleAutoTapService.isReady()) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan dulu tombol 2 (Aksesibilitas) agar bisa Auto-Tap otomatis!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                ensureOverlayThenCapture()
+            }
+        }
+
+        btnStop.setOnClickListener {
+            startService(Intent(this, GapleScreenService::class.java).apply {
+                action = GapleScreenService.ACTION_STOP
+            })
+            tvStatus.text = "Status: Dihentikan."
+        }
+
+        updateBadges()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateBadges()
+        val filter = IntentFilter(GapleScreenService.ACTION_STATUS_BROADCAST)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(statusReceiver, filter)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try {
+            unregisterReceiver(statusReceiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateBadges() {
+        val serverUrl = currentServerUrl()
+        val cookie = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
+        val loggedIn = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
+            .getBoolean("serverLoggedIn", false)
+        if (cookie.isNotBlank() && loggedIn) {
+            tvAuthBadge.text = "Sesi Server: Tersimpan (Siap sinkron 2/3 HP)"
+            tvAuthBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAuthBadge.text = "Sesi Server: Belum login — tekan tombol 1 dulu"
+            tvAuthBadge.setTextColor(Color.parseColor("#FBBF24"))
+        }
+
+        if (GapleAutoTapService.isReady()) {
+            tvAccBadge.text = "Izin Auto-Tap: AKTIF (Siap Tap Otomatis!)"
+            tvAccBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAccBadge.text = "Izin Auto-Tap: BELUM AKTIF — tekan tombol 2 untuk aktifkan"
+            tvAccBadge.setTextColor(Color.parseColor("#FB7185"))
+        }
+    }
+
+    private fun ensureOverlayThenCapture() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Izinkan tampil di atas aplikasi lain", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:$packageName")
+            )
+            overlayPermLauncher.launch(intent)
+        } else {
+            requestScreenCapture()
+        }
+    }
+
+    private fun requestScreenCapture() {
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun openLoginDialog() {
+        val serverUrl = currentServerUrl()
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D111A"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#171E2E"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val tvTitle = TextView(this).apply {
+            text = "Login Google lalu tunggu halaman utama muncul..."
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClose = Button(this).apply {
+            text = "Tutup"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                CookieManager.getInstance().flush()
+                updateBadges()
+                dialog.dismiss()
+            }
+        }
+        topBar.addView(tvTitle)
+        topBar.addView(btnClose)
+        box.addView(topBar)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+        }
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean = false
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null &&
+                    url.startsWith(serverUrl) &&
+                    !url.contains("__cookie_check") &&
+                    !url.contains("applet-auth")
+                ) {
+                    cm.flush()
+                    getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("serverLoggedIn", true)
+                        .apply()
+                    tvTitle.text = "Login berhasil! Tekan Tutup lalu tekan 3. MULAI."
+                    updateBadges()
+                }
+            }
+        }
+
+        box.addView(webView)
+        dialog.setContentView(box)
+        dialog.setOnDismissListener {
+            webView.destroy()
+            updateBadges()
+        }
+        dialog.show()
+        webView.loadUrl(serverUrl)
+    }
+}
+
+class GapleAutoTapService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: GapleAutoTapService? = null
+            private set
+
+        fun isReady(): Boolean = instance != null
+
+        fun tap(x: Float, y: Float, durationMs: Long = 55L): Boolean {
+            val svc = instance ?: return false
+            return svc.performTap(x, y, durationMs)
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // No event monitoring required; service exists to dispatch tap gestures reliably.
+    }
+
+    override fun onInterrupt() {
+        // Ignore interrupts
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    fun performTap(x: Float, y: Float, durationMs: Long = 55L): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(30L, 200L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val latch = CountDownLatch(1)
+        var ok = false
+        val started = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                ok = true
+                latch.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                ok = false
+                latch.countDown()
+            }
+        }, mainHandler)
+        if (!started) return false
+        try {
+            latch.await(700L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return ok
+    }
+}
+
+data class HandTile(
+    val a: Int,
+    val b: Int,
+    val code: String,
+    val rect: Rect,
+    val playable: Boolean
+)
+
+data class TableTile(
+    val a: Int,
+    val b: Int,
+    val code: String,
+    val rect: Rect,
+    val horizontal: Boolean,
+    val tip1X: Int,
+    val tip1Y: Int,
+    val pip1: Int,
+    val tip2X: Int,
+    val tip2Y: Int,
+    val pip2: Int
+)
+
+data class GapleFrameState(
+    val hand: List<HandTile>,
+    val isMyTurn: Boolean,
+    val hasTimerBar: Boolean,
+    val tableTiles: List<TableTile>,
+    val topEndPip: Int?,
+    val bottomEndPip: Int?,
+    val topEndPos: Pair<Int, Int>?,
+    val bottomEndPos: Pair<Int, Int>?
+)
+
+object LocalGapleReader {
+
+    private fun canonicalCode(p1: Int, p2: Int): String {
+        val a = min(p1, p2).coerceIn(0, 6)
+        val b = max(p1, p2).coerceIn(0, 6)
+        return "$a-$b"
+    }
+
+    private fun isCardPixel(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        if (max(r, max(g, b)) < 62) return false
+        if (g > r + 12 && b > r + 10 && r < 75) return false
+        return true
+    }
+
+    private fun isRedPipPixel(p: Int, bgLum: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        return if (bgLum >= 160) {
+            r > 140 && (r - g) > 50 && (r - b) > 50
+        } else {
+            r > 55 && (r - g) > 22 && (r - b) > 20
+        }
+    }
+
+    private fun readHalfPip(pixels: IntArray, w: Int, h: Int, x0: Int, x1: Int, y0: Int, y1: Int): Pair<Int, Int> {
+        val lx0 = x0.coerceIn(0, w - 1)
+        val lx1 = x1.coerceIn(lx0, w - 1)
+        val ly0 = y0.coerceIn(0, h - 1)
+        val ly1 = y1.coerceIn(ly0, h - 1)
+        if (lx1 - lx0 < 8 || ly1 - ly0 < 8) return 0 to 240
+
+        val lums = ArrayList<Int>(48)
+        for (x in listOf(min(lx1, lx0 + 3), max(lx0, lx1 - 3))) {
+            var y = ly0 + 3
+            while (y <= ly1 - 3) {
+                val p = pixels[y * w + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                lums.add((r + g + b) / 3)
+                y += 3
+            }
+        }
+        val bgLum = if (lums.isNotEmpty()) {
+            lums.sorted()[lums.size / 2]
+        } else 240
+
+        var totR = 0
+        var totP = 0
+        for (y in (ly0 + 2)..max(ly0 + 2, ly1 - 2)) {
+            val rowOff = y * w
+            for (x in (lx0 + 2)..max(lx0 + 2, lx1 - 2)) {
+                totP += 1
+                if (isRedPipPixel(pixels[rowOff + x], bgLum)) totR += 1
+            }
+        }
+        if (totR <= max(4, (totP * 0.012f).toInt())) {
+            return 0 to bgLum
+        }
+
+        val cw = lx1 - lx0 + 1
+        val ch = ly1 - ly0 + 1
+
+        fun zoneRed(fx: Float, fy: Float, rf: Float = 0.085f): Boolean {
+            val px = lx0 + (cw * fx).toInt()
+            val py = ly0 + (ch * fy).toInt()
+            val rx = max(2, (cw * rf).toInt())
+            val ry = max(2, (ch * rf).toInt())
+            var rc = 0
+            var tc = 0
+            for (yy in max(ly0, py - ry)..min(ly1, py + ry)) {
+                val rowOff = yy * w
+                for (xx in max(lx0, px - rx)..min(lx1, px + rx)) {
+                    tc += 1
+                    if (isRedPipPixel(pixels[rowOff + xx], bgLum)) rc += 1
+                }
+            }
+            return tc > 0 && (rc.toFloat() / tc) >= 0.34f
+        }
+
+        val mc = zoneRed(0.50f, 0.50f, 0.058f)
+        val ml = zoneRed(0.28f, 0.50f, 0.080f)
+        val mr = zoneRed(0.72f, 0.50f, 0.080f)
+        val tl = zoneRed(0.27f, 0.25f, 0.100f)
+        val tr = zoneRed(0.73f, 0.25f, 0.100f)
+        val bl = zoneRed(0.27f, 0.75f, 0.100f)
+        val br = zoneRed(0.73f, 0.75f, 0.100f)
+        val tl6 = zoneRed(0.28f, 0.21f, 0.090f)
+        val tr6 = zoneRed(0.72f, 0.21f, 0.090f)
+        val bl6 = zoneRed(0.28f, 0.79f, 0.090f)
+        val br6 = zoneRed(0.72f, 0.79f, 0.090f)
+
+        val pips = when {
+            !mc && ml && mr && (tl || tl6) && (tr || tr6) && (bl || bl6) && (br || br6) -> 6
+            mc && tl && tr && bl && br && !ml && !mr -> 5
+            !mc && tl && tr && bl && br && !ml && !mr -> 4
+            mc && ((tr && bl && !tl && !br) || (tl && br && !tr && !bl)) -> 3
+            !mc && ((tr && bl && !tl && !br) || (tl && br && !tr && !bl)) -> 2
+            mc && !tl && !tr && !bl && !br -> 1
+            else -> {
+                var c = 0
+                if (tl) c++
+                if (tr) c++
+                if (ml) c++
+                if (mc) c++
+                if (mr) c++
+                if (bl) c++
+                if (br) c++
+                c.coerceIn(0, 6)
+            }
+        }
+        return pips to bgLum
+    }
+
+    private fun detectBottomTurnTimer(pixels: IntArray, w: Int, h: Int): Boolean {
+        val y0 = (h * 0.82f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.95f).toInt().coerceIn(y0, h - 1)
+        val x0 = (w * 0.34f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.66f).toInt().coerceIn(x0, w - 1)
+        val minRun = max(18, (w * 0.028f).toInt())
+        var barRows = 0
+
+        for (y in y0..y1) {
+            val rowOff = y * w
+            var run = 0
+            var maxRun = 0
+            for (x in x0..x1) {
+                val p = pixels[rowOff + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val isBar = (g > 145 && b < 90 && (g - b) > 75) || (r > 190 && g > 115 && b < 85)
+                if (isBar) {
+                    run += 1
+                    if (run > maxRun) maxRun = run
+                } else {
+                    run = 0
+                }
+            }
+            if (maxRun >= minRun) {
+                barRows += 1
+                if (barRows >= 2) return true
+            }
+        }
+        return false
+    }
+
+    private fun detectHand(pixels: IntArray, w: Int, h: Int): List<HandTile> {
+        val yStart = (h * 0.66f).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * 0.86f).toInt().coerceIn(yStart, h - 1)
+        val xScan0 = (w * 0.12f).toInt().coerceIn(0, w - 1)
+        val xScan1 = (w * 0.88f).toInt().coerceIn(xScan0, w - 1)
+        val rowThresh = max(12, (w * 0.04f).toInt())
+        val minBandH = max(24, (h * 0.04f).toInt())
+
+        var bestBandStart = -1
+        var bestBandEnd = -1
+        var curStart = -1
+        for (y in yStart..yEnd) {
+            val rowOff = y * w
+            var hits = 0
+            var x = xScan0
+            while (x <= xScan1) {
+                if (isCardPixel(pixels[rowOff + x])) hits += 1
+                x += 3
+            }
+            if (hits >= rowThresh) {
+                if (curStart == -1) curStart = y
+            } else if (curStart != -1) {
+                if (y - 1 - curStart >= minBandH && (y - 1 - curStart) > (bestBandEnd - bestBandStart)) {
+                    bestBandStart = curStart
+                    bestBandEnd = y - 1
+                }
+                curStart = -1
+            }
+        }
+        if (curStart != -1 && (yEnd - curStart >= minBandH) && (yEnd - curStart) > (bestBandEnd - bestBandStart)) {
+            bestBandStart = curStart
+            bestBandEnd = yEnd
+        }
+        if (bestBandStart == -1) return emptyList()
+
+        val bandH = bestBandEnd - bestBandStart
+        val scanY0 = bestBandStart + bandH / 5
+        val scanY1 = bestBandEnd - bandH / 5
+        val segs = ArrayList<Pair<Int, Int>>()
+        var inSeg = false
+        var sx = 0
+        val segX0 = (w * 0.06f).toInt().coerceIn(0, w - 1)
+        val segX1 = (w * 0.94f).toInt().coerceIn(segX0, w - 1)
+        val minCardW = max(18, (w * 0.045f).toInt())
+        val maxCardW = (w * 0.145f).toInt()
+
+        for (x in segX0..segX1) {
+            var hits = 0
+            var tot = 0
+            var y = scanY0
+            while (y <= scanY1) {
+                tot += 1
+                if (isCardPixel(pixels[y * w + x])) hits += 1
+                y += 2
+            }
+            if (tot > 0 && hits >= tot * 0.65f) {
+                if (!inSeg) {
+                    inSeg = true
+                    sx = x
+                }
+            } else if (inSeg) {
+                inSeg = false
+                val cw = x - sx
+                if (cw in minCardW..maxCardW) {
+                    segs.add(sx to (x - 1))
+                }
+            }
+        }
+        if (inSeg) {
+            val cw = segX1 - sx + 1
+            if (cw in minCardW..maxCardW) {
+                segs.add(sx to segX1)
+            }
+        }
+        if (segs.isEmpty() || segs.size > 6) return emptyList()
+
+        val y0List = ArrayList<Int>(segs.size)
+        val y1List = ArrayList<Int>(segs.size)
+        val widths = ArrayList<Int>(segs.size)
+        val topSearch = max(0, bestBandStart - 15)
+        val botSearch = min(h - 1, bestBandEnd + 15)
+
+        for ((x0, x1) in segs) {
+            val sampleX = min(x1, x0 + 4)
+            var fy0 = -1
+            var fy1 = -1
+            for (y in topSearch..botSearch) {
+                if (isCardPixel(pixels[y * w + sampleX])) {
+                    if (fy0 == -1) fy0 = y
+                    fy1 = y
+                }
+            }
+            if (fy0 != -1 && fy1 - fy0 >= minBandH) {
+                y0List.add(fy0)
+                y1List.add(fy1)
+                widths.add(x1 - x0 + 1)
+            }
+        }
+        if (y0List.isEmpty()) return emptyList()
+
+        val medY0 = y0List.sorted()[y0List.size / 2]
+        val medW = widths.sorted()[widths.size / 2]
+        val rawMedY1 = y1List.sorted()[y1List.size / 2]
+        val medY1 = min(rawMedY1, medY0 + (medW * 1.98f).toInt()).coerceAtLeast(medY0 + minBandH)
+
+        val out = ArrayList<HandTile>(segs.size)
+        for ((x0, x1) in segs) {
+            val divSearch0 = medY0 + ((medY1 - medY0) * 0.42f).toInt()
+            val divSearch1 = medY0 + ((medY1 - medY0) * 0.58f).toInt()
+            var bestDivY = (medY0 + medY1) / 2
+            var bestDivR = -1
+            for (y in divSearch0..divSearch1) {
+                val rowOff = y * w
+                var rc = 0
+                var x = x0 + 4
+                while (x <= x1 - 4) {
+                    val p = pixels[rowOff + x]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    if (r > g + 22 && r > b + 20) rc += 1
+                    x += 2
+                }
+                if (rc > bestDivR) {
+                    bestDivR = rc
+                    bestDivY = y
+                }
+            }
+
+            val (p1, bg1) = readHalfPip(pixels, w, h, x0, x1, medY0, bestDivY - 2)
+            val (p2, bg2) = readHalfPip(pixels, w, h, x0, x1, bestDivY + 3, medY1)
+            val playable = ((bg1 + bg2) / 2) >= 160
+            out.add(
+                HandTile(
+                    a = p1,
+                    b = p2,
+                    code = canonicalCode(p1, p2),
+                    rect = Rect(x0, medY0, x1, medY1),
+                    playable = playable
+                )
+            )
+        }
+        return out
+    }
+
+    private fun isWhiteTablePx(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        return r >= 185 && g >= 185 && b >= 185 && (max(r, max(g, b)) - min(r, min(g, b))) <= 38
+    }
+
+    private fun isBrightRedDividerPx(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        return r >= 160 && (r - g) >= 55 && (r - b) >= 55
+    }
+
+    private fun detectTableTiles(pixels: IntArray, w: Int, h: Int): List<TableTile> {
+        val fx0 = (w * 0.14f).toInt().coerceIn(0, w - 1)
+        val fx1 = (w * 0.86f).toInt().coerceIn(fx0, w - 1)
+        val fy0 = (h * 0.21f).toInt().coerceIn(0, h - 1)
+        val fy1 = (h * 0.67f).toInt().coerceIn(fy0, h - 1)
+
+        val expectedHalf = max(18, (w * 0.042f).toInt())
+        val minLineLen = max(14, (expectedHalf * 0.62f).toInt())
+        val maxLineLen = (expectedHalf * 1.45f).toInt()
+        val found = ArrayList<TableTile>()
+
+        fun overlapsExisting(cx: Int, cy: Int): Boolean {
+            for (t in found) {
+                if (abs(t.rect.centerX() - cx) < expectedHalf && abs(t.rect.centerY() - cy) < expectedHalf) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // 1. Horizontal divider lines -> Vertical tiles
+        for (y in fy0..fy1) {
+            val rowOff = y * w
+            var x = fx0
+            while (x <= fx1) {
+                if (isBrightRedDividerPx(pixels[rowOff + x])) {
+                    val sx = x
+                    while (x <= fx1 && isBrightRedDividerPx(pixels[rowOff + x])) x++
+                    val len = x - sx
+                    if (len in minLineLen..maxLineLen) {
+                        val cx = (sx + x - 1) / 2
+                        if (!overlapsExisting(cx, y)) {
+                            // Verify white half above and below
+                            val aboveOk = y - expectedHalf / 2 >= 0 && isWhiteTablePx(pixels[(y - max(4, expectedHalf / 4)) * w + cx])
+                            val belowOk = y + expectedHalf / 2 < h && isWhiteTablePx(pixels[(y + max(4, expectedHalf / 4)) * w + cx])
+                            if (aboveOk && belowOk) {
+                                val halfW = (len * 0.56f).toInt().coerceAtLeast(10)
+                                val halfH = (len * 0.96f).toInt().coerceAtLeast(16)
+                                val rx0 = (cx - halfW).coerceIn(0, w - 1)
+                                val rx1 = (cx + halfW).coerceIn(rx0, w - 1)
+                                val ry0 = (y - halfH).coerceIn(0, h - 1)
+                                val ry1 = (y + halfH).coerceIn(ry0, h - 1)
+                                val (p1, bg1) = readHalfPip(pixels, w, h, rx0, rx1, ry0, y - 2)
+                                val (p2, bg2) = readHalfPip(pixels, w, h, rx0, rx1, y + 2, ry1)
+                                if (bg1 >= 175 && bg2 >= 175) {
+                                    found.add(
+                                        TableTile(
+                                            a = p1,
+                                            b = p2,
+                                            code = canonicalCode(p1, p2),
+                                            rect = Rect(rx0, ry0, rx1, ry1),
+                                            horizontal = false,
+                                            tip1X = cx,
+                                            tip1Y = ry0 + halfH / 2,
+                                            pip1 = p1,
+                                            tip2X = cx,
+                                            tip2Y = ry1 - halfH / 2,
+                                            pip2 = p2
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    x++
+                }
+            }
+        }
+
+        // 2. Vertical divider lines -> Horizontal tiles
+        for (x in fx0..fx1) {
+            var y = fy0
+            while (y <= fy1) {
+                if (isBrightRedDividerPx(pixels[y * w + x])) {
+                    val sy = y
+                    while (y <= fy1 && isBrightRedDividerPx(pixels[y * w + x])) y++
+                    val len = y - sy
+                    if (len in minLineLen..maxLineLen) {
+                        val cy = (sy + y - 1) / 2
+                        if (!overlapsExisting(x, cy)) {
+                            val leftOk = x - expectedHalf / 2 >= 0 && isWhiteTablePx(pixels[cy * w + (x - max(4, expectedHalf / 4))])
+                            val rightOk = x + expectedHalf / 2 < w && isWhiteTablePx(pixels[cy * w + (x + max(4, expectedHalf / 4))])
+                            if (leftOk && rightOk) {
+                                val halfH = (len * 0.56f).toInt().coerceAtLeast(10)
+                                val halfW = (len * 0.96f).toInt().coerceAtLeast(16)
+                                val rx0 = (x - halfW).coerceIn(0, w - 1)
+                                val rx1 = (x + halfW).coerceIn(rx0, w - 1)
+                                val ry0 = (cy - halfH).coerceIn(0, h - 1)
+                                val ry1 = (cy + halfH).coerceIn(ry0, h - 1)
+                                val (p1, bg1) = readHalfPip(pixels, w, h, rx0, x - 2, ry0, ry1)
+                                val (p2, bg2) = readHalfPip(pixels, w, h, x + 2, rx1, ry0, ry1)
+                                if (bg1 >= 175 && bg2 >= 175) {
+                                    found.add(
+                                        TableTile(
+                                            a = p1,
+                                            b = p2,
+                                            code = canonicalCode(p1, p2),
+                                            rect = Rect(rx0, ry0, rx1, ry1),
+                                            horizontal = true,
+                                            tip1X = rx0 + halfW / 2,
+                                            tip1Y = cy,
+                                            pip1 = p1,
+                                            tip2X = rx1 - halfW / 2,
+                                            tip2Y = cy,
+                                            pip2 = p2
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    y++
+                }
+            }
+        }
+
+        // Deduplicate by tile code
+        val unique = LinkedHashMap<String, TableTile>()
+        for (t in found) {
+            if (!unique.containsKey(t.code)) unique[t.code] = t
+        }
+        return unique.values.toList()
+    }
+
+    private fun inferOpenEnds(
+        tableTiles: List<TableTile>,
+        hand: List<HandTile>,
+        isMyTurn: Boolean,
+        w: Int
+    ): QuadEnds {
+        if (tableTiles.isEmpty()) return QuadEnds(null, null, null, null)
+        if (tableTiles.size == 1) {
+            val t = tableTiles[0]
+            return QuadEnds(t.pip1, t.pip2, t.tip1X to t.tip1Y, t.tip2X to t.tip2Y)
+        }
+
+        val linkDist = max(24f, w * 0.085f)
+        val openTips = ArrayList<Triple<Int, Int, Int>>() // x, y, pip
+        for ((i, t) in tableTiles.withIndex()) {
+            var adj1 = false
+            var adj2 = false
+            for ((j, o) in tableTiles.withIndex()) {
+                if (i == j) continue
+                val d1a = hypot((t.tip1X - o.tip1X).toDouble(), (t.tip1Y - o.tip1Y).toDouble())
+                val d1b = hypot((t.tip1X - o.tip2X).toDouble(), (t.tip1Y - o.tip2Y).toDouble())
+                if (min(d1a, d1b) <= linkDist) adj1 = true
+
+                val d2a = hypot((t.tip2X - o.tip1X).toDouble(), (t.tip2Y - o.tip1Y).toDouble())
+                val d2b = hypot((t.tip2X - o.tip2X).toDouble(), (t.tip2Y - o.tip2Y).toDouble())
+                if (min(d2a, d2b) <= linkDist) adj2 = true
+            }
+            if (!adj1) openTips.add(Triple(t.tip1X, t.tip1Y, t.pip1))
+            if (!adj2) openTips.add(Triple(t.tip2X, t.tip2Y, t.pip2))
+        }
+
+        if (openTips.size < 2) {
+            val sorted = tableTiles.sortedBy { it.rect.centerY() }
+            val topT = sorted.first()
+            val botT = sorted.last()
+            return QuadEnds(topT.pip1, botT.pip2, topT.tip1X to topT.tip1Y, botT.tip2X to botT.tip2Y)
+        }
+
+        openTips.sortBy { it.second }
+        val topTip = openTips.first()
+        val botTip = openTips.last()
+        var eTop = topTip.third
+        var eBot = botTip.third
+
+        // Self-check against playable vs dimmed hand cards during our turn
+        if (isMyTurn && hand.isNotEmpty()) {
+            val playable = hand.filter { it.playable }
+            val dimmed = hand.filter { !it.playable }
+            val currentFits = playable.all { (it.a == eTop || it.b == eTop || it.a == eBot || it.b == eBot) } &&
+                dimmed.none { (it.a == eTop || it.b == eTop || it.a == eBot || it.b == eBot) }
+            if (!currentFits && openTips.size > 2) {
+                for (i in openTips.indices) {
+                    for (j in (i + 1) until openTips.size) {
+                        val a = openTips[i].third
+                        val b = openTips[j].third
+                        val ok = playable.all { it.a == a || it.b == a || it.a == b || it.b == b } &&
+                            dimmed.none { it.a == a || it.b == a || it.a == b || it.b == b }
+                        if (ok) {
+                            return QuadEnds(
+                                a, b,
+                                openTips[i].first to openTips[i].second,
+                                openTips[j].first to openTips[j].second
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return QuadEnds(eTop, eBot, topTip.first to topTip.second, botTip.first to botTip.second)
+    }
+
+    private data class QuadEnds(
+        val topPip: Int?,
+        val bottomPip: Int?,
+        val topPos: Pair<Int, Int>?,
+        val bottomPos: Pair<Int, Int>?
+    )
+
+    fun detectBlueSlots(bmp: Bitmap): List<Rect> {
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val x0 = (w * 0.12f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * 0.88f).toInt().coerceIn(x0, w - 1)
+        val y0 = (h * 0.20f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * 0.71f).toInt().coerceIn(y0, h - 1)
+
+        fun isBlueSlot(p: Int): Boolean {
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            return b >= 145 && (b - r) >= 65 && (b - g) >= 25
+        }
+
+        val step = 2
+        val gridW = (x1 - x0) / step + 1
+        val gridH = (y1 - y0) / step + 1
+        val visited = BooleanArray(gridW * gridH)
+        val rects = ArrayList<Rect>()
+
+        for (gy in 0 until gridH) {
+            val py = y0 + gy * step
+            val rowOff = py * w
+            for (gx in 0 until gridW) {
+                val gi = gy * gridW + gx
+                if (visited[gi]) continue
+                val px = x0 + gx * step
+                if (!isBlueSlot(pixels[rowOff + px])) continue
+
+                visited[gi] = true
+                val qx = IntArray(gridW * gridH)
+                val qy = IntArray(gridW * gridH)
+                var head = 0
+                var tail = 0
+                qx[tail] = gx
+                qy[tail] = gy
+                tail++
+
+                var minX = px
+                var maxX = px
+                var minY = py
+                var maxY = py
+                var cnt = 0
+
+                while (head < tail) {
+                    val cx = qx[head]
+                    val cy = qy[head]
+                    head++
+                    cnt++
+                    val rpx = x0 + cx * step
+                    val rpy = y0 + cy * step
+                    if (rpx < minX) minX = rpx
+                    if (rpx > maxX) maxX = rpx
+                    if (rpy < minY) minY = rpy
+                    if (rpy > maxY) maxY = rpy
+
+                    for (d in 0 until 4) {
+                        val nx = when (d) { 0 -> cx + 1; 1 -> cx - 1; else -> cx }
+                        val ny = when (d) { 2 -> cy + 1; 3 -> cy - 1; else -> cy }
+                        if (nx in 0 until gridW && ny in 0 until gridH) {
+                            val ni = ny * gridW + nx
+                            if (!visited[ni] && isBlueSlot(pixels[(y0 + ny * step) * w + (x0 + nx * step)])) {
+                                visited[ni] = true
+                                qx[tail] = nx
+                                qy[tail] = ny
+                                tail++
+                            }
+                        }
+                    }
+                }
+
+                if (cnt >= 12 && (maxX - minX) >= 12 && (maxY - minY) >= 12) {
+                    rects.add(Rect(minX, minY, maxX, maxY))
+                }
+            }
+        }
+        rects.sortBy { it.centerY() }
+        return rects
+    }
+
+    fun analyze(bmp: Bitmap): GapleFrameState {
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val hand = detectHand(pixels, w, h)
+        val hasTimer = detectBottomTurnTimer(pixels, w, h)
+        val playableCnt = hand.count { it.playable }
+        val dimmedCnt = hand.count { !it.playable }
+        val isMyTurn = hand.isNotEmpty() && (hasTimer || (playableCnt >= 1 && dimmedCnt >= 1))
+
+        val tableTiles = detectTableTiles(pixels, w, h)
+        val ends = inferOpenEnds(tableTiles, hand, isMyTurn, w)
+
+        return GapleFrameState(
+            hand = hand,
+            isMyTurn = isMyTurn,
+            hasTimerBar = hasTimer,
+            tableTiles = tableTiles,
+            topEndPip = ends.topPip,
+            bottomEndPip = ends.bottomPip,
+            topEndPos = ends.topPos,
+            bottomEndPos = ends.bottomPos
+        )
+    }
+}
+
+class GapleScreenService : Service() {
+
+    companion object {
+        const val DEFAULT_BASE_URL = "https://ais-pre-cpobxuy43ggs4nnfuq3hdb-221067954590.asia-northeast1.run.app"
+        const val ACTION_START = "START_GAPLE"
+        const val ACTION_STOP = "STOP_GAPLE"
+        const val ACTION_TOGGLE_PANEL = "TOGGLE_PANEL"
+        const val ACTION_TOGGLE_AUTOTAP = "TOGGLE_AUTOTAP"
+        const val ACTION_STATUS_BROADCAST = "com.gaple.autoreader.STATUS"
+
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_ROOM_CODE = "room_code"
+        const val EXTRA_SLOT = "slot"
+        const val EXTRA_SERVER_URL = "server_url"
+        const val EXTRA_AUTO_TAP = "auto_tap"
+        const val EXTRA_STATUS_MSG = "status_msg"
+
+        private const val CHANNEL_ID = "gaple_auto_screen_scan"
+        private const val NOTIF_ID = 301
+    }
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var cachedScreenBmp: Bitmap? = null
+    private val captureLock = Any()
+
+    private var baseUrl = DEFAULT_BASE_URL
+    private var roomCode = "7788"
+    private var slot = "p1"
+    @Volatile private var autoTapEnabled = true
+
+    private var capWidth = 720
+    private var capHeight = 1600
+    private var realDisplayW = 720
+    private var realDisplayH = 1600
+
+    private val isRunning = AtomicBoolean(false)
+    private val isBusy = AtomicBoolean(false)
+
+    @Volatile private var lastSyncedSig = ""
+    @Volatile private var lastSyncAt = 0L
+    @Volatile private var lastActedTurnKey = ""
+    @Volatile private var lastActedAt = 0L
+    @Volatile private var latestDecisionJson: JSONObject? = null
+    @Volatile private var latestFrameState: GapleFrameState? = null
+
+    private var windowManager: WindowManager? = null
+    private var coinView: TextView? = null
+    private var coinBg: GradientDrawable? = null
+    private var coinParams: WindowManager.LayoutParams? = null
+    private var infoPanelView: LinearLayout? = null
+    private var infoPanelParams: WindowManager.LayoutParams? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val loopExecutor = Executors.newSingleThreadExecutor()
+    private val syncExecutor = Executors.newSingleThreadExecutor()
+
+    private val scanLoopRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning.get()) return
+            if (!isBusy.get()) {
+                loopExecutor.execute { processTick() }
+            }
+            mainHandler.postDelayed(this, 300L)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                cleanup()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_AUTOTAP -> {
+                autoTapEnabled = !autoTapEnabled
+                updateCoinUi()
+                if (infoPanelView != null) showInfoPanel()
+                return START_STICKY
+            }
+            ACTION_TOGGLE_PANEL -> {
+                mainHandler.post {
+                    if (infoPanelView != null) removeInfoPanelImmediate() else showInfoPanel()
+                }
+                return START_STICKY
+            }
+            ACTION_START -> {
+                roomCode = intent.getStringExtra(EXTRA_ROOM_CODE) ?: "7788"
+                slot = intent.getStringExtra(EXTRA_SLOT) ?: "p1"
+                baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
+                autoTapEnabled = intent.getBooleanExtra(EXTRA_AUTO_TAP, true)
+
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                try {
+                    startForegroundWithNotif("Siaga Gaple · Kamar $roomCode (${slot.uppercase()})")
+                    initMediaProjection(resultCode, resultData)
+                    isRunning.set(true)
+                    showFloatingCoin()
+                    mainHandler.postDelayed(scanLoopRunnable, 350L)
+                } catch (e: Exception) {
+                    updateStatus("Error: ${e.message ?: "Gagal mulai"}")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncDisplaySize()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun getRealMetrics(): DisplayMetrics {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return dm
+    }
+
+    private fun computeSize(): Pair<Int, Int> {
+        val m = getRealMetrics()
+        realDisplayW = m.widthPixels
+        realDisplayH = m.heightPixels
+        val scale = minOf(1f, 1920f / maxOf(m.widthPixels, m.heightPixels).toFloat())
+        val w = ((m.widthPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val h = ((m.heightPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        return w to h
+    }
+
+    private fun syncDisplaySize() {
+        val m = getRealMetrics()
+        if (m.widthPixels == realDisplayW && m.heightPixels == realDisplayH) return
+        val vd = virtualDisplay ?: return
+        synchronized(captureLock) {
+            val (w, h) = computeSize()
+            capWidth = w
+            capHeight = h
+            val old = imageReader
+            val reader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)
+            imageReader = reader
+            vd.setSurface(reader.surface)
+            vd.resize(capWidth, capHeight, m.densityDpi)
+            old?.close()
+        }
+    }
+
+    private fun initMediaProjection(resultCode: Int, data: Intent) {
+        cleanupProjectionOnly()
+        val (w, h) = computeSize()
+        capWidth = w
+        capHeight = h
+
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val mp = mpm.getMediaProjection(resultCode, data) ?: run {
+            stopSelf()
+            return
+        }
+        mediaProjection = mp
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                cleanup()
+                stopSelf()
+            }
+        }, mainHandler)
+
+        val reader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+        virtualDisplay = mp.createVirtualDisplay(
+            "GapleScreenCapture",
+            capWidth,
+            capHeight,
+            getRealMetrics().densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            mainHandler
+        )
+    }
+
+    private fun captureFrameBitmap(): Bitmap? {
+        synchronized(captureLock) {
+            val reader = imageReader ?: return null
+            val img = try {
+                reader.acquireLatestImage()
+            } catch (_: Exception) {
+                null
+            } ?: return cachedScreenBmp?.copy(Bitmap.Config.ARGB_8888, false)
+
+            try {
+                val plane = img.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * img.width
+                val fullW = img.width + rowPadding / pixelStride
+                val rawBmp = Bitmap.createBitmap(fullW, img.height, Bitmap.Config.ARGB_8888)
+                rawBmp.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(rawBmp, 0, 0, img.width, img.height)
+                rawBmp.recycle()
+                cachedScreenBmp?.recycle()
+                cachedScreenBmp = cropped
+                return cropped.copy(Bitmap.Config.ARGB_8888, false)
+            } finally {
+                img.close()
+            }
+        }
+    }
+
+    private fun toTapPoint(bx: Int, by: Int, bmpW: Int, bmpH: Int): Pair<Float, Float> {
+        val tx = bx.toFloat() * realDisplayW.toFloat() / max(1, bmpW).toFloat()
+        val ty = by.toFloat() * realDisplayH.toFloat() / max(1, bmpH).toFloat()
+        return tx to ty
+    }
+
+    private fun processTick() {
+        if (!isBusy.compareAndSet(false, true)) return
+        try {
+            val bmp = captureFrameBitmap() ?: return
+            val state = try {
+                LocalGapleReader.analyze(bmp)
+            } finally {
+                bmp.recycle()
+            }
+            latestFrameState = state
+
+            val now = System.currentTimeMillis()
+            val handCodes = state.hand.map { it.code }
+            val playableCodes = state.hand.filter { it.playable }.map { it.code }
+            val tableCodes = state.tableTiles.map { it.code }
+            val sig = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}|${state.isMyTurn}"
+
+            if (sig != lastSyncedSig || now - lastSyncAt >= 1200L) {
+                lastSyncedSig = sig
+                lastSyncAt = now
+                postStateAndRefreshDecision(state, handCodes, playableCodes, tableCodes)
+            }
+            updateCoinUi()
+
+            if (state.isMyTurn && autoTapEnabled && state.hand.isNotEmpty()) {
+                val turnKey = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}"
+                if (turnKey != lastActedTurnKey || now - lastActedAt >= 3600L) {
+                    handleAutoTapTurn(turnKey)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            isBusy.set(false)
+        }
+    }
+
+    private fun handleAutoTapTurn(initialTurnKey: String) {
+        // Short settle wait for card dim & teammate sync
+        try {
+            Thread.sleep(300L)
+        } catch (_: InterruptedException) {
+            return
+        }
+        if (!isRunning.get() || !autoTapEnabled) return
+
+        val bmp = captureFrameBitmap() ?: return
+        val bmpW = bmp.width
+        val bmpH = bmp.height
+        val freshState = try {
+            LocalGapleReader.analyze(bmp)
+        } finally {
+            bmp.recycle()
+        }
+        latestFrameState = freshState
+        if (!freshState.isMyTurn || freshState.hand.isEmpty()) return
+
+        val handCodes = freshState.hand.map { it.code }
+        val playableCodes = freshState.hand.filter { it.playable }.map { it.code }
+        val tableCodes = freshState.tableTiles.map { it.code }
+        postStateAndRefreshDecision(freshState, handCodes, playableCodes, tableCodes)
+
+        val chosen = chooseBestMove(freshState) ?: return
+        val card = chosen.first
+        val targetEnd = chosen.second
+
+        lastActedTurnKey = initialTurnKey
+        lastActedAt = System.currentTimeMillis()
+
+        if (!GapleAutoTapService.isReady()) {
+            updateStatus("GILIRANMU: Main [${card.a}|${card.b}] → ujung $targetEnd (Aktifkan Aksesibilitas untuk auto-tap!)")
+            return
+        }
+
+        // TAP 1: Tap the chosen card at the bottom hand
+        val (cTx, cTy) = toTapPoint(card.rect.centerX(), card.rect.centerY(), bmpW, bmpH)
+        updateStatus("Auto-Tap [${card.a}|${card.b}] ($targetEnd)...")
+        GapleAutoTapService.tap(cTx, cTy, 55L)
+
+        // Wait for blue highlight slot(s) to appear on the table felt
+        var blueSlots: List<Rect> = emptyList()
+        var slotBmpW = bmpW
+        var slotBmpH = bmpH
+        for (waitMs in listOf(240L, 180L)) {
+            try {
+                Thread.sleep(waitMs)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (!isRunning.get()) return
+            val sBmp = captureFrameBitmap() ?: continue
+            slotBmpW = sBmp.width
+            slotBmpH = sBmp.height
+            blueSlots = try {
+                LocalGapleReader.detectBlueSlots(sBmp)
+            } finally {
+                sBmp.recycle()
+            }
+            if (blueSlots.isNotEmpty()) break
+        }
+
+        if (blueSlots.isNotEmpty()) {
+            val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
+            val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
+            GapleAutoTapService.tap(sTx, sTy, 55L)
+            updateStatus("Selesai Tap [${card.a}|${card.b}] → slot biru ($targetEnd)!")
+            lastActedAt = System.currentTimeMillis()
+        } else {
+            // Check if card already placed cleanly on single-tap
+            val postBmp = captureFrameBitmap()
+            if (postBmp != null) {
+                val postState = try { LocalGapleReader.analyze(postBmp) } finally { postBmp.recycle() }
+                if (!postState.isMyTurn || postState.hand.size < freshState.hand.size) {
+                    updateStatus("Kartu [${card.a}|${card.b}] terkirim!")
+                }
+            }
+        }
+    }
+
+    private fun pickBlueSlot(slots: List<Rect>, state: GapleFrameState, targetEnd: String): Rect {
+        if (slots.size == 1) return slots[0]
+        return when (targetEnd) {
+            "top" -> {
+                val anchor = state.topEndPos
+                if (anchor != null) {
+                    slots.minByOrNull { hypot((it.centerX() - anchor.first).toDouble(), (it.centerY() - anchor.second).toDouble()) } ?: slots.first()
+                } else {
+                    slots.minByOrNull { it.centerY() } ?: slots.first()
+                }
+            }
+            "bottom" -> {
+                val anchor = state.bottomEndPos
+                if (anchor != null) {
+                    slots.minByOrNull { hypot((it.centerX() - anchor.first).toDouble(), (it.centerY() - anchor.second).toDouble()) } ?: slots.last()
+                } else {
+                    slots.maxByOrNull { it.centerY() } ?: slots.last()
+                }
+            }
+            else -> slots.first()
+        }
+    }
+
+    private fun chooseBestMove(state: GapleFrameState): Pair<HandTile, String>? {
+        val candidates = state.hand.filter { it.playable }.ifEmpty { state.hand }
+        if (candidates.isEmpty()) return null
+
+        val dec = latestDecisionJson?.optJSONObject("bestMove")
+        if (dec != null) {
+            val recTile = dec.optString("tile", "")
+            val recEnd = dec.optString("targetEnd", "auto")
+            val match = candidates.firstOrNull { it.code == recTile }
+            if (match != null) {
+                return match to recEnd
+            }
+        }
+
+        // Local fast fallback heuristic: dump doubles & heaviest pips first, favor matching remaining hand
+        val best = candidates.maxByOrNull { card ->
+            val isDbl = if (card.a == card.b) 450 else 0
+            val pipSum = (card.a + card.b) * 30
+            val follow = state.hand.count { other ->
+                other !== card && (other.a == card.a || other.b == card.a || other.a == card.b || other.b == card.b)
+            } * 180
+            isDbl + pipSum + follow
+        } ?: candidates[0]
+        return best to "auto"
+    }
+
+    private fun postStateAndRefreshDecision(
+        state: GapleFrameState,
+        handCodes: List<String>,
+        playableCodes: List<String>,
+        tableCodes: List<String>
+    ) {
+        try {
+            val payload = JSONObject().apply {
+                put("type", "slot:update")
+                put("slot", slot)
+                put("hand", JSONArray(handCodes))
+                put("playableTiles", JSONArray(playableCodes))
+                put("tableTiles", JSONArray(tableCodes))
+                put("openEnds", JSONObject().apply {
+                    if (state.topEndPip != null) put("topEnd", state.topEndPip) else put("topEnd", JSONObject.NULL)
+                    if (state.bottomEndPip != null) put("bottomEnd", state.bottomEndPip) else put("bottomEnd", JSONObject.NULL)
+                })
+                put("isMyTurn", state.isMyTurn)
+            }
+
+            val conn = (URL("$baseUrl/api/gaple/room/$roomCode/action").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val cookie = CookieManager.getInstance().getCookie(baseUrl)
+                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                instanceFollowRedirects = false
+                connectTimeout = 900
+                readTimeout = 900
+                doOutput = true
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                it.write(payload.toString())
+            }
+            if (conn.responseCode in 200..299) {
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                val obj = JSONObject(txt)
+                val decObj = obj.optJSONObject("decisions")?.optJSONObject(slot)
+                if (decObj != null) {
+                    latestDecisionJson = decObj
+                }
+            }
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showFloatingCoin() {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                removeCoinImmediate()
+                val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                windowManager = wm
+                val sizePx = dp(58)
+                val bg = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#059669"))
+                    setStroke(dp(2), Color.parseColor("#A7F3D0"))
+                }
+                coinBg = bg
+
+                val coin = TextView(this).apply {
+                    text = "${slot.uppercase()}\nGAPLE"
+                    setTextColor(Color.WHITE)
+                    textSize = 10.5f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = bg
+                    elevation = 14f
+                }
+
+                val params = WindowManager.LayoutParams(
+                    sizePx,
+                    sizePx,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = dp(12)
+                    y = dp(120)
+                }
+
+                var sx = 0
+                var sy = 0
+                var tx = 0f
+                var ty = 0f
+                var moved = false
+                var downAt = 0L
+
+                coin.setOnTouchListener { _, ev ->
+                    when (ev.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            sx = params.x
+                            sy = params.y
+                            tx = ev.rawX
+                            ty = ev.rawY
+                            moved = false
+                            downAt = SystemClock.uptimeMillis()
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = (ev.rawX - tx).toInt()
+                            val dy = (ev.rawY - ty).toInt()
+                            if (abs(dx) > 10 || abs(dy) > 10) {
+                                moved = true
+                                params.x = sx + dx
+                                params.y = sy + dy
+                                try { wm.updateViewLayout(coin, params) } catch (_: Exception) {}
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (!moved && SystemClock.uptimeMillis() - downAt < 500L) {
+                                if (infoPanelView != null) removeInfoPanelImmediate() else showInfoPanel()
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                wm.addView(coin, params)
+                coinView = coin
+                coinParams = params
+                updateCoinUi()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun updateCoinUi() {
+        val coin = coinView ?: return
+        val bg = coinBg ?: return
+        val st = latestFrameState
+        val dec = latestDecisionJson
+        val modeLabel = dec?.optString("activeMode", "2HP") ?: "2HP"
+        val isTurn = st?.isMyTurn == true
+        val count = st?.hand?.size ?: 0
+
+        val apply = {
+            when {
+                !autoTapEnabled -> {
+                    coin.text = "${slot.uppercase()}\nMANUAL"
+                    bg.setColor(Color.parseColor("#475569"))
+                    bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
+                }
+                isTurn -> {
+                    coin.text = "${slot.uppercase()}\nTAP!"
+                    bg.setColor(Color.parseColor("#D97706"))
+                    bg.setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
+                count > 0 -> {
+                    coin.text = "${slot.uppercase()}·${count}\n$modeLabel"
+                    bg.setColor(Color.parseColor("#059669"))
+                    bg.setStroke(dp(2), Color.parseColor("#6EE7B7"))
+                }
+                else -> {
+                    coin.text = "${slot.uppercase()}\n$modeLabel"
+                    bg.setColor(Color.parseColor("#0284C7"))
+                    bg.setStroke(dp(2), Color.parseColor("#BAE6FD"))
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else mainHandler.post(apply)
+    }
+
+    private fun showInfoPanel() {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                removeInfoPanelImmediate()
+                val wm = (windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager).also {
+                    windowManager = it
+                }
+
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(14).toFloat()
+                        setColor(Color.parseColor("#EC0D111A"))
+                        setStroke(dp(2), Color.parseColor("#10B981"))
+                    }
+                }
+
+                val dec = latestDecisionJson
+                val modeStr = dec?.optString("activeMode", "1HP") ?: "1HP"
+                val handsObj = dec?.optJSONObject("teamHands")
+                val emptyArr = dec?.optJSONArray("opponentEmptyPips")
+                val emptyList = ArrayList<String>()
+                if (emptyArr != null) {
+                    for (i in 0 until emptyArr.length()) emptyList.add(emptyArr.optInt(i).toString())
+                }
+                val bestObj = dec?.optJSONObject("bestMove")
+
+                val header = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                header.addView(TextView(this).apply {
+                    text = "GAPLE $modeStr · Kamar $roomCode (${slot.uppercase()})"
+                    setTextColor(Color.parseColor("#34D399"))
+                    textSize = 12.5f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                header.addView(TextView(this).apply {
+                    text = "✕"
+                    setTextColor(Color.WHITE)
+                    textSize = 14f
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                    setOnClickListener { removeInfoPanelImmediate() }
+                })
+                box.addView(header)
+
+                fun fmtHand(key: String): String {
+                    val arr = handsObj?.optJSONArray(key) ?: return "-"
+                    if (arr.length() == 0) return "-"
+                    val out = ArrayList<String>(arr.length())
+                    for (i in 0 until arr.length()) out.add("[${arr.optString(i)}]")
+                    return out.joinToString(" ")
+                }
+
+                val infoTxt = buildString {
+                    appendLine("P1: ${fmtHand("p1")}")
+                    appendLine("P2: ${fmtHand("p2")}")
+                    val p3h = fmtHand("p3")
+                    if (p3h != "-") appendLine("P3: $p3h")
+                    appendLine("Angka Kosong di Lawan: ${if (emptyList.isEmpty()) "Belum ada" else emptyList.joinToString(", ")}")
+                    if (bestObj != null) {
+                        appendLine("Saran: [${bestObj.optString("tile")}] → ${bestObj.optString("reason")}")
+                    }
+                }.trim()
+
+                box.addView(TextView(this).apply {
+                    text = infoTxt
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    textSize = 11.5f
+                    setPadding(0, dp(6), 0, dp(8))
+                })
+
+                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                btnRow.addView(Button(this).apply {
+                    text = if (autoTapEnabled) "AUTO-TAP: ON" else "AUTO-TAP: OFF"
+                    setBackgroundColor(Color.parseColor(if (autoTapEnabled) "#10B981" else "#64748B"))
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                    setOnClickListener {
+                        autoTapEnabled = !autoTapEnabled
+                        updateCoinUi()
+                        showInfoPanel()
+                    }
+                })
+                btnRow.addView(Button(this).apply {
+                    text = "Reset Meja"
+                    setBackgroundColor(Color.parseColor("#F59E0B"))
+                    setTextColor(Color.parseColor("#0F172A"))
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginStart = dp(6) }
+                    setOnClickListener {
+                        lastActedTurnKey = ""
+                        syncExecutor.execute { resetRoomOnServer() }
+                        removeInfoPanelImmediate()
+                    }
+                })
+                box.addView(btnRow)
+
+                val params = WindowManager.LayoutParams(
+                    min(dp(336), realDisplayW - dp(20)),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = infoPanelParams?.x ?: dp(10)
+                    y = infoPanelParams?.y ?: dp(72)
+                }
+
+                wm.addView(box, params)
+                infoPanelView = box
+                infoPanelParams = params
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun resetRoomOnServer() {
+        try {
+            val conn = (URL("$baseUrl/api/gaple/room/$roomCode/action").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val cookie = CookieManager.getInstance().getCookie(baseUrl)
+                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                connectTimeout = 1500
+                readTimeout = 1500
+                doOutput = true
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                it.write("""{"type":"room:reset"}""")
+            }
+            conn.responseCode
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun removeCoinImmediate() {
+        val v = coinView
+        val wm = windowManager
+        coinView = null
+        coinBg = null
+        coinParams = null
+        if (v != null && wm != null) {
+            try { wm.removeView(v) } catch (_: Exception) {}
+        }
+    }
+
+    private fun removeInfoPanelImmediate() {
+        val v = infoPanelView
+        val wm = windowManager
+        infoPanelView = null
+        if (v != null && wm != null) {
+            try { wm.removeView(v) } catch (_: Exception) {}
+        }
+    }
+
+    private fun startForegroundWithNotif(text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Gaple Auto 2-3HP", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        } else 0
+        ServiceCompat.startForeground(this, NOTIF_ID, buildNotif(text), fgType)
+    }
+
+    private fun buildNotif(text: String): Notification {
+        val toggleTapIntent = PendingIntent.getService(
+            this, 31,
+            Intent(this, GapleScreenService::class.java).apply { action = ACTION_TOGGLE_AUTOTAP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val panelIntent = PendingIntent.getService(
+            this, 32,
+            Intent(this, GapleScreenService::class.java).apply { action = ACTION_TOGGLE_PANEL },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 33,
+            Intent(this, GapleScreenService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("Gaple Auto · ${slot.uppercase()} ($roomCode)")
+            .setContentText(text)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_play, "AutoTap", toggleTapIntent)
+            .addAction(android.R.drawable.ic_menu_view, "Tim", panelIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .build()
+    }
+
+    private fun updateStatus(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotif(text))
+        sendBroadcast(Intent(ACTION_STATUS_BROADCAST).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATUS_MSG, text)
+        })
+    }
+
+    private fun cleanupProjectionOnly() {
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+        cachedScreenBmp?.recycle()
+        cachedScreenBmp = null
+    }
+
+    private fun cleanup() {
+        isRunning.set(false)
+        mainHandler.removeCallbacks(scanLoopRunnable)
+        removeInfoPanelImmediate()
+        removeCoinImmediate()
+        cleanupProjectionOnly()
+    }
+
+    override fun onDestroy() {
+        cleanup()
+        loopExecutor.shutdownNow()
+        syncExecutor.shutdownNow()
+        super.onDestroy()
+    }
+}
