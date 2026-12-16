@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.2"
+            text = "Gaple Auto 2–3 HP · v1.3"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -586,13 +586,18 @@ class GapleAutoTapService : AccessibilityService() {
         return dispatchPathGesture(stroke, 1000L)
     }
 
-    fun performDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 260L): Boolean {
+    fun performDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
+        val sx1 = x1.coerceAtLeast(4f)
+        val sy1 = y1.coerceAtLeast(4f)
+        val sx2 = x2.coerceAtLeast(4f)
+        val sy2 = y2.coerceAtLeast(4f)
         val path = Path().apply {
-            moveTo(x1.coerceAtLeast(4f), y1.coerceAtLeast(4f))
-            lineTo(x2.coerceAtLeast(4f), y2.coerceAtLeast(4f))
+            moveTo(sx1, sy1)
+            lineTo(sx1 + (sx2 - sx1) * 0.15f, sy1 + (sy2 - sy1) * 0.15f)
+            lineTo(sx2, sy2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(160L, 500L))
-        return dispatchPathGesture(stroke, 1200L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(180L, 600L))
+        return dispatchPathGesture(stroke, 1300L)
     }
 
     private fun dispatchPathGesture(stroke: GestureDescription.StrokeDescription, waitMs: Long): Boolean {
@@ -1716,9 +1721,19 @@ class GapleScreenService : Service() {
             val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
             val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
             showTapMarker(sTx, sTy, "#CC00E5FF")
-            val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
-            lastTapDebug = "[${card.a}|${card.b}] T1=OK slots=${blueSlots.size} T2=$tap2Ok"
-            updateStatus("Selesai Tap [${card.a}|${card.b}] → slot biru ($targetEnd)!")
+            val dragOk = GapleAutoTapService.drag(cTx, cTy, sTx, sTy, 320L)
+            try { Thread.sleep(240L) } catch (_: InterruptedException) { return }
+            val afterDragBmp = captureFrameBitmap()
+            val afterDragState = if (afterDragBmp != null) {
+                try { LocalGapleReader.analyze(afterDragBmp) } finally { afterDragBmp.recycle() }
+            } else null
+            if (afterDragState != null && afterDragState.isMyTurn && afterDragState.hand.size >= freshState.hand.size) {
+                val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
+                lastTapDebug = "[${card.a}|${card.b}] Drag=$dragOk + Tap2=$tap2Ok slots=${blueSlots.size}"
+            } else {
+                lastTapDebug = "[${card.a}|${card.b}] Geser->$targetEnd ($dragOk)"
+            }
+            updateStatus("Geser [${card.a}|${card.b}] → slot biru ($targetEnd)!")
             lastActedAt = System.currentTimeMillis()
             return
         }
