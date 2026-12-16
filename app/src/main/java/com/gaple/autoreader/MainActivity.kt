@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.1"
+            text = "Gaple Auto 2–3 HP · v1.2"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -535,11 +535,23 @@ class GapleAutoTapService : AccessibilityService() {
         var instance: GapleAutoTapService? = null
             private set
 
+        @Volatile
+        var lastError: String = ""
+            private set
+
         fun isReady(): Boolean = instance != null
 
-        fun tap(x: Float, y: Float, durationMs: Long = 75L): Boolean {
-            val svc = instance ?: return false
+        fun tap(x: Float, y: Float, durationMs: Long = 115L): Boolean {
+            val svc = instance ?: run {
+                lastError = "Layanan Aksesibilitas belum tersambung"
+                return false
+            }
             return svc.performTap(x, y, durationMs)
+        }
+
+        fun drag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 260L): Boolean {
+            val svc = instance ?: return false
+            return svc.performDrag(x1, y1, x2, y2, durationMs)
         }
     }
 
@@ -548,6 +560,7 @@ class GapleAutoTapService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        lastError = ""
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -565,30 +578,48 @@ class GapleAutoTapService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun performTap(x: Float, y: Float, durationMs: Long = 75L): Boolean {
-        val sx = x.coerceAtLeast(2f)
-        val sy = y.coerceAtLeast(2f)
+    fun performTap(x: Float, y: Float, durationMs: Long = 115L): Boolean {
+        val sx = x.coerceAtLeast(4f)
+        val sy = y.coerceAtLeast(4f)
+        val path = Path().apply { moveTo(sx, sy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(70L, 250L))
+        return dispatchPathGesture(stroke, 1000L)
+    }
+
+    fun performDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 260L): Boolean {
         val path = Path().apply {
-            moveTo(sx, sy)
-            lineTo(sx + 1f, sy + 1f)
+            moveTo(x1.coerceAtLeast(4f), y1.coerceAtLeast(4f))
+            lineTo(x2.coerceAtLeast(4f), y2.coerceAtLeast(4f))
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(50L, 200L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(160L, 500L))
+        return dispatchPathGesture(stroke, 1200L)
+    }
+
+    private fun dispatchPathGesture(stroke: GestureDescription.StrokeDescription, waitMs: Long): Boolean {
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val latch = CountDownLatch(1)
         var ok = false
         val dispatchBlock = Runnable {
-            val started = dispatchGesture(gesture, object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    ok = true
-                    latch.countDown()
-                }
+            try {
+                val started = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        ok = true
+                        lastError = ""
+                        latch.countDown()
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    ok = false
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        ok = false
+                        lastError = "onCancelled"
+                        latch.countDown()
+                    }
+                }, mainHandler)
+                if (!started) {
+                    lastError = "dispatchGesture=false"
                     latch.countDown()
                 }
-            }, mainHandler)
-            if (!started) {
+            } catch (e: Exception) {
+                lastError = e.message ?: "dispatchException"
                 latch.countDown()
             }
         }
@@ -598,7 +629,9 @@ class GapleAutoTapService : AccessibilityService() {
             mainHandler.post(dispatchBlock)
         }
         try {
-            latch.await(900L, TimeUnit.MILLISECONDS)
+            if (!latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                lastError = "timeout"
+            }
         } catch (_: InterruptedException) {
         }
         return ok
@@ -1344,6 +1377,8 @@ class GapleScreenService : Service() {
     @Volatile private var lastActedAt = 0L
     @Volatile private var latestDecisionJson: JSONObject? = null
     @Volatile private var latestFrameState: GapleFrameState? = null
+    @Volatile private var lastSyncDebug = "Menunggu..."
+    @Volatile private var lastTapDebug = "Belum tap"
 
     private var windowManager: WindowManager? = null
     private var coinView: TextView? = null
@@ -1428,27 +1463,32 @@ class GapleScreenService : Service() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun getRealMetrics(): DisplayMetrics {
+    private fun getRealScreenSize(): Triple<Int, Int, Int> {
         val dm = DisplayMetrics()
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
-        return dm
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.maximumWindowMetrics.bounds
+            Triple(b.width().coerceAtLeast(360), b.height().coerceAtLeast(360), dm.densityDpi)
+        } else {
+            Triple(dm.widthPixels.coerceAtLeast(360), dm.heightPixels.coerceAtLeast(360), dm.densityDpi)
+        }
     }
 
     private fun computeSize(): Pair<Int, Int> {
-        val m = getRealMetrics()
-        realDisplayW = m.widthPixels
-        realDisplayH = m.heightPixels
-        val scale = minOf(1f, 1920f / maxOf(m.widthPixels, m.heightPixels).toFloat())
-        val w = ((m.widthPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
-        val h = ((m.heightPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val (sw, sh, _) = getRealScreenSize()
+        realDisplayW = sw
+        realDisplayH = sh
+        val scale = minOf(1f, 1920f / maxOf(sw, sh).toFloat())
+        val w = ((sw * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val h = ((sh * scale).toInt().coerceAtLeast(360)) and 1.inv()
         return w to h
     }
 
     private fun syncDisplaySize() {
-        val m = getRealMetrics()
-        if (m.widthPixels == realDisplayW && m.heightPixels == realDisplayH) return
+        val (sw, sh, dpi) = getRealScreenSize()
+        if (sw == realDisplayW && sh == realDisplayH) return
         val vd = virtualDisplay ?: return
         synchronized(captureLock) {
             val (w, h) = computeSize()
@@ -1458,7 +1498,7 @@ class GapleScreenService : Service() {
             val reader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)
             imageReader = reader
             vd.setSurface(reader.surface)
-            vd.resize(capWidth, capHeight, m.densityDpi)
+            vd.resize(capWidth, capHeight, dpi)
             old?.close()
         }
     }
@@ -1488,7 +1528,7 @@ class GapleScreenService : Service() {
             "GapleScreenCapture",
             capWidth,
             capHeight,
-            getRealMetrics().densityDpi,
+            getRealScreenSize().third,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
@@ -1526,9 +1566,46 @@ class GapleScreenService : Service() {
     }
 
     private fun toTapPoint(bx: Int, by: Int, bmpW: Int, bmpH: Int): Pair<Float, Float> {
-        val tx = bx.toFloat() * realDisplayW.toFloat() / max(1, bmpW).toFloat()
-        val ty = by.toFloat() * realDisplayH.toFloat() / max(1, bmpH).toFloat()
+        val tx = (bx.toFloat() * realDisplayW.toFloat() / max(1, bmpW).toFloat())
+            .coerceIn(6f, (realDisplayW - 6).toFloat())
+        val ty = (by.toFloat() * realDisplayH.toFloat() / max(1, bmpH).toFloat())
+            .coerceIn(6f, (realDisplayH - 6).toFloat())
         return tx to ty
+    }
+
+    private fun showTapMarker(tx: Float, ty: Float, colorHex: String) {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
+                val sz = dp(26)
+                val dot = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor(colorHex))
+                        setStroke(dp(2), Color.WHITE)
+                    }
+                }
+                val lp = WindowManager.LayoutParams(
+                    sz,
+                    sz,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = (tx - sz / 2f).toInt()
+                    y = (ty - sz / 2f).toInt()
+                }
+                wm.addView(dot, lp)
+                mainHandler.postDelayed({
+                    try { wm.removeView(dot) } catch (_: Exception) {}
+                }, 520L)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun processTick() {
@@ -1552,13 +1629,15 @@ class GapleScreenService : Service() {
             if (sig != lastSyncedSig || now - lastSyncAt >= 1200L) {
                 lastSyncedSig = sig
                 lastSyncAt = now
-                postStateAndRefreshDecision(state, handCodes, playableCodes, tableCodes)
+                syncExecutor.execute {
+                    postStateAndRefreshDecision(state, handCodes, playableCodes, tableCodes)
+                }
             }
             updateCoinUi()
 
             if (state.isMyTurn && autoTapEnabled && state.hand.isNotEmpty()) {
                 val turnKey = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}"
-                if (turnKey != lastActedTurnKey || now - lastActedAt >= 3600L) {
+                if (turnKey != lastActedTurnKey || now - lastActedAt >= 2400L) {
                     handleAutoTapTurn(turnKey)
                 }
             }
@@ -1569,9 +1648,8 @@ class GapleScreenService : Service() {
     }
 
     private fun handleAutoTapTurn(initialTurnKey: String) {
-        // Short settle wait for card dim & teammate sync
         try {
-            Thread.sleep(300L)
+            Thread.sleep(220L)
         } catch (_: InterruptedException) {
             return
         }
@@ -1588,11 +1666,6 @@ class GapleScreenService : Service() {
         latestFrameState = freshState
         if (!freshState.isMyTurn || freshState.hand.isEmpty()) return
 
-        val handCodes = freshState.hand.map { it.code }
-        val playableCodes = freshState.hand.filter { it.playable }.map { it.code }
-        val tableCodes = freshState.tableTiles.map { it.code }
-        postStateAndRefreshDecision(freshState, handCodes, playableCodes, tableCodes)
-
         val chosen = chooseBestMove(freshState) ?: return
         val card = chosen.first
         val targetEnd = chosen.second
@@ -1601,24 +1674,27 @@ class GapleScreenService : Service() {
         lastActedAt = System.currentTimeMillis()
 
         if (!GapleAutoTapService.isReady()) {
+            lastTapDebug = "Aksesibilitas belum aktif"
             updateStatus("GILIRANMU: Main [${card.a}|${card.b}] → ujung $targetEnd (Aktifkan Aksesibilitas untuk auto-tap!)")
             return
         }
 
-        // TAP 1: Tap the chosen card at the bottom hand
+        // TAP 1: Stationary tap on chosen card
         val (cTx, cTy) = toTapPoint(card.rect.centerX(), card.rect.centerY(), bmpW, bmpH)
+        showTapMarker(cTx, cTy, "#CCFFEB3B")
         updateStatus("Auto-Tap [${card.a}|${card.b}] ($targetEnd)...")
-        val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 75L)
+        val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 115L)
         if (!tap1Ok) {
-            updateStatus("Tap 1 gagal — matikan & nyalakan lagi Aksesibilitas 'Gaple Auto 2-3HP'!")
+            lastTapDebug = "Tap1 GAGAL (${GapleAutoTapService.lastError}) @(${cTx.toInt()},${cTy.toInt()})"
+            updateStatus("Tap 1 gagal: ${GapleAutoTapService.lastError}")
             return
         }
 
-        // Wait for blue highlight slot(s) to appear on the table felt
+        // Wait for blue highlight slot(s) on the table felt
         var blueSlots: List<Rect> = emptyList()
         var slotBmpW = bmpW
         var slotBmpH = bmpH
-        for (waitMs in listOf(260L, 200L)) {
+        for (waitMs in listOf(220L, 180L, 180L)) {
             try {
                 Thread.sleep(waitMs)
             } catch (_: InterruptedException) {
@@ -1639,19 +1715,52 @@ class GapleScreenService : Service() {
         if (blueSlots.isNotEmpty()) {
             val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
             val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
-            GapleAutoTapService.tap(sTx, sTy, 75L)
+            showTapMarker(sTx, sTy, "#CC00E5FF")
+            val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
+            lastTapDebug = "[${card.a}|${card.b}] T1=OK slots=${blueSlots.size} T2=$tap2Ok"
             updateStatus("Selesai Tap [${card.a}|${card.b}] → slot biru ($targetEnd)!")
             lastActedAt = System.currentTimeMillis()
-        } else {
-            // Check if card already placed cleanly on single-tap
-            val postBmp = captureFrameBitmap()
-            if (postBmp != null) {
-                val postState = try { LocalGapleReader.analyze(postBmp) } finally { postBmp.recycle() }
-                if (!postState.isMyTurn || postState.hand.size < freshState.hand.size) {
-                    updateStatus("Kartu [${card.a}|${card.b}] terkirim!")
-                }
-            }
+            return
         }
+
+        // Check if Tap 1 alone already placed the card
+        val postBmp = captureFrameBitmap()
+        val postState = if (postBmp != null) {
+            try { LocalGapleReader.analyze(postBmp) } finally { postBmp.recycle() }
+        } else null
+        if (postState != null && (!postState.isMyTurn || postState.hand.size < freshState.hand.size)) {
+            lastTapDebug = "[${card.a}|${card.b}] T1=OK (langsung jalan)"
+            updateStatus("Kartu [${card.a}|${card.b}] terkirim!")
+            return
+        }
+
+        // Fallback if blue slot not found: tap center on empty table or drag card to target area
+        val isLandscape = bmpW > bmpH
+        val targetPt = when {
+            freshState.tableTiles.isEmpty() -> toTapPoint((bmpW * 0.50f).toInt(), (bmpH * (if (isLandscape) 0.45f else 0.47f)).toInt(), bmpW, bmpH)
+            targetEnd == "top" && freshState.topEndPos != null -> toTapPoint(freshState.topEndPos.first, freshState.topEndPos.second, bmpW, bmpH)
+            targetEnd == "bottom" && freshState.bottomEndPos != null -> toTapPoint(freshState.bottomEndPos.first, freshState.bottomEndPos.second, bmpW, bmpH)
+            else -> toTapPoint((bmpW * 0.50f).toInt(), (bmpH * 0.46f).toInt(), bmpW, bmpH)
+        }
+        showTapMarker(targetPt.first, targetPt.second, "#CC00E5FF")
+        val tapCenterOk = if (freshState.tableTiles.isEmpty()) GapleAutoTapService.tap(targetPt.first, targetPt.second, 115L) else false
+        if (tapCenterOk) {
+            try { Thread.sleep(220L) } catch (_: InterruptedException) { return }
+        }
+        val afterCenterBmp = captureFrameBitmap()
+        val afterCenterState = if (afterCenterBmp != null) {
+            try { LocalGapleReader.analyze(afterCenterBmp) } finally { afterCenterBmp.recycle() }
+        } else null
+        if (afterCenterState == null || !afterCenterState.isMyTurn || afterCenterState.hand.size < freshState.hand.size) {
+            lastTapDebug = "[${card.a}|${card.b}] T1=OK + TapMeja=OK"
+            updateStatus("Kartu [${card.a}|${card.b}] dikirim ke meja!")
+            return
+        }
+
+        val dragOk = GapleAutoTapService.drag(cTx, cTy, targetPt.first, targetPt.second, 260L)
+        lastTapDebug = "[${card.a}|${card.b}] T1=OK slots=0 drag=$dragOk"
+        updateStatus("Geser [${card.a}|${card.b}] ke meja...")
+        lastActedAt = System.currentTimeMillis()
     }
 
     private fun pickBlueSlot(slots: List<Rect>, state: GapleFrameState, targetEnd: String): Rect {
@@ -1736,16 +1845,25 @@ class GapleScreenService : Service() {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
                 it.write(payload.toString())
             }
-            if (conn.responseCode in 200..299) {
+            val code = conn.responseCode
+            if (code in 200..299) {
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = JSONObject(txt)
                 val decObj = obj.optJSONObject("decisions")?.optJSONObject(slot)
                 if (decObj != null) {
                     latestDecisionJson = decObj
+                    lastSyncDebug = "OK (${decObj.optString("activeMode", "1HP")})"
+                } else {
+                    lastSyncDebug = "OK 200 (tanpa data)"
                 }
+            } else if (code in 300..399 || code == 401 || code == 403) {
+                lastSyncDebug = "Perlu Login Ulang (HTTP $code)"
+            } else {
+                lastSyncDebug = "HTTP $code"
             }
             conn.disconnect()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastSyncDebug = "Gagal: ${e.javaClass.simpleName}"
         }
     }
 
@@ -1934,6 +2052,8 @@ class GapleScreenService : Service() {
 
                 val infoTxt = buildString {
                     appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
+                    appendLine("Sinkron Server: $lastSyncDebug")
+                    appendLine("Tap Terakhir: $lastTapDebug")
                     appendLine("P1: ${fmtHand("p1")}")
                     appendLine("P2: ${fmtHand("p2")}")
                     val p3h = fmtHand("p3")
