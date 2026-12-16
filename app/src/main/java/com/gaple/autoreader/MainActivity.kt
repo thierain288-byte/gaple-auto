@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.0"
+            text = "Gaple Auto 2–3 HP · v1.1"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -537,7 +537,7 @@ class GapleAutoTapService : AccessibilityService() {
 
         fun isReady(): Boolean = instance != null
 
-        fun tap(x: Float, y: Float, durationMs: Long = 55L): Boolean {
+        fun tap(x: Float, y: Float, durationMs: Long = 75L): Boolean {
             val svc = instance ?: return false
             return svc.performTap(x, y, durationMs)
         }
@@ -565,26 +565,40 @@ class GapleAutoTapService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun performTap(x: Float, y: Float, durationMs: Long = 55L): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(30L, 200L))
+    fun performTap(x: Float, y: Float, durationMs: Long = 75L): Boolean {
+        val sx = x.coerceAtLeast(2f)
+        val sy = y.coerceAtLeast(2f)
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(sx + 1f, sy + 1f)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(50L, 200L))
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val latch = CountDownLatch(1)
         var ok = false
-        val started = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                ok = true
-                latch.countDown()
-            }
+        val dispatchBlock = Runnable {
+            val started = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok = true
+                    latch.countDown()
+                }
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                ok = false
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    ok = false
+                    latch.countDown()
+                }
+            }, mainHandler)
+            if (!started) {
                 latch.countDown()
             }
-        }, mainHandler)
-        if (!started) return false
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatchBlock.run()
+        } else {
+            mainHandler.post(dispatchBlock)
+        }
         try {
-            latch.await(700L, TimeUnit.MILLISECONDS)
+            latch.await(900L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
         return ok
@@ -637,7 +651,8 @@ object LocalGapleReader {
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
         if (max(r, max(g, b)) < 62) return false
-        if (g > r + 12 && b > r + 10 && r < 75) return false
+        if (g > r + 10 && b >= r && max(r, max(g, b)) < 210) return false
+        if (g > r + 15) return false
         return true
     }
 
@@ -743,11 +758,13 @@ object LocalGapleReader {
     }
 
     private fun detectBottomTurnTimer(pixels: IntArray, w: Int, h: Int): Boolean {
-        val y0 = (h * 0.82f).toInt().coerceIn(0, h - 1)
-        val y1 = (h * 0.95f).toInt().coerceIn(y0, h - 1)
-        val x0 = (w * 0.34f).toInt().coerceIn(0, w - 1)
-        val x1 = (w * 0.66f).toInt().coerceIn(x0, w - 1)
-        val minRun = max(18, (w * 0.028f).toInt())
+        val isLandscape = w > h
+        val ref = min(w, h)
+        val y0 = (h * (if (isLandscape) 0.78f else 0.82f)).toInt().coerceIn(0, h - 1)
+        val y1 = (h * (if (isLandscape) 0.98f else 0.95f)).toInt().coerceIn(y0, h - 1)
+        val x0 = (w * (if (isLandscape) 0.55f else 0.32f)).toInt().coerceIn(0, w - 1)
+        val x1 = (w * (if (isLandscape) 0.88f else 0.68f)).toInt().coerceIn(x0, w - 1)
+        val minRun = max(12, (ref * 0.022f).toInt())
         var barRows = 0
 
         for (y in y0..y1) {
@@ -759,7 +776,7 @@ object LocalGapleReader {
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                val isBar = (g > 145 && b < 90 && (g - b) > 75) || (r > 190 && g > 115 && b < 85)
+                val isBar = (g > 140 && b < 95 && (g - b) > 70) || (r > 185 && g > 110 && b < 90)
                 if (isBar) {
                     run += 1
                     if (run > maxRun) maxRun = run
@@ -776,12 +793,14 @@ object LocalGapleReader {
     }
 
     private fun detectHand(pixels: IntArray, w: Int, h: Int): List<HandTile> {
-        val yStart = (h * 0.66f).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * 0.86f).toInt().coerceIn(yStart, h - 1)
-        val xScan0 = (w * 0.12f).toInt().coerceIn(0, w - 1)
-        val xScan1 = (w * 0.88f).toInt().coerceIn(xScan0, w - 1)
-        val rowThresh = max(12, (w * 0.04f).toInt())
-        val minBandH = max(24, (h * 0.04f).toInt())
+        val isLandscape = w > h
+        val ref = min(w, h)
+        val yStart = (h * (if (isLandscape) 0.72f else 0.66f)).toInt().coerceIn(0, h - 1)
+        val yEnd = (h * (if (isLandscape) 0.985f else 0.86f)).toInt().coerceIn(yStart, h - 1)
+        val xScan0 = (w * (if (isLandscape) 0.26f else 0.12f)).toInt().coerceIn(0, w - 1)
+        val xScan1 = (w * (if (isLandscape) 0.70f else 0.88f)).toInt().coerceIn(xScan0, w - 1)
+        val rowThresh = max(10, (ref * 0.032f).toInt())
+        val minBandH = max(22, (h * (if (isLandscape) 0.06f else 0.04f)).toInt())
 
         var bestBandStart = -1
         var bestBandEnd = -1
@@ -816,10 +835,41 @@ object LocalGapleReader {
         val segs = ArrayList<Pair<Int, Int>>()
         var inSeg = false
         var sx = 0
-        val segX0 = (w * 0.06f).toInt().coerceIn(0, w - 1)
-        val segX1 = (w * 0.94f).toInt().coerceIn(segX0, w - 1)
-        val minCardW = max(18, (w * 0.045f).toInt())
-        val maxCardW = (w * 0.145f).toInt()
+        val segX0 = (w * (if (isLandscape) 0.24f else 0.06f)).toInt().coerceIn(0, w - 1)
+        val segX1 = (w * (if (isLandscape) 0.70f else 0.94f)).toInt().coerceIn(segX0, w - 1)
+        val minCardW = max(16, (ref * 0.042f).toInt())
+        val maxCardW = (ref * 0.16f).toInt()
+
+        fun addSegment(segStart: Int, segEnd: Int) {
+            val cw = segEnd - segStart + 1
+            if (cw in minCardW..maxCardW) {
+                segs.add(segStart to segEnd)
+            } else if (cw > maxCardW && cw <= (maxCardW * 2.15f).toInt()) {
+                val midLo = segStart + (cw * 0.38f).toInt()
+                val midHi = segStart + (cw * 0.62f).toInt()
+                var bestSplit = segStart + cw / 2
+                var bestLum = Int.MAX_VALUE
+                for (mx in midLo..midHi) {
+                    var colLum = 0
+                    var yy = scanY0
+                    while (yy <= scanY1) {
+                        val p = pixels[yy * w + mx]
+                        colLum += ((p shr 16) and 0xFF) + ((p shr 8) and 0xFF) + (p and 0xFF)
+                        yy += 3
+                    }
+                    if (colLum < bestLum) {
+                        bestLum = colLum
+                        bestSplit = mx
+                    }
+                }
+                val w1 = bestSplit - segStart
+                val w2 = segEnd - bestSplit
+                if (w1 >= minCardW && w2 >= minCardW) {
+                    segs.add(segStart to (bestSplit - 1))
+                    segs.add((bestSplit + 1) to segEnd)
+                }
+            }
+        }
 
         for (x in segX0..segX1) {
             var hits = 0
@@ -837,17 +887,11 @@ object LocalGapleReader {
                 }
             } else if (inSeg) {
                 inSeg = false
-                val cw = x - sx
-                if (cw in minCardW..maxCardW) {
-                    segs.add(sx to (x - 1))
-                }
+                addSegment(sx, x - 1)
             }
         }
         if (inSeg) {
-            val cw = segX1 - sx + 1
-            if (cw in minCardW..maxCardW) {
-                segs.add(sx to segX1)
-            }
+            addSegment(sx, segX1)
         }
         if (segs.isEmpty() || segs.size > 6) return emptyList()
 
@@ -935,14 +979,16 @@ object LocalGapleReader {
     }
 
     private fun detectTableTiles(pixels: IntArray, w: Int, h: Int): List<TableTile> {
-        val fx0 = (w * 0.14f).toInt().coerceIn(0, w - 1)
-        val fx1 = (w * 0.86f).toInt().coerceIn(fx0, w - 1)
-        val fy0 = (h * 0.21f).toInt().coerceIn(0, h - 1)
-        val fy1 = (h * 0.67f).toInt().coerceIn(fy0, h - 1)
+        val isLandscape = w > h
+        val ref = min(w, h)
+        val fx0 = (w * (if (isLandscape) 0.22f else 0.14f)).toInt().coerceIn(0, w - 1)
+        val fx1 = (w * (if (isLandscape) 0.78f else 0.86f)).toInt().coerceIn(fx0, w - 1)
+        val fy0 = (h * (if (isLandscape) 0.15f else 0.21f)).toInt().coerceIn(0, h - 1)
+        val fy1 = (h * (if (isLandscape) 0.72f else 0.67f)).toInt().coerceIn(fy0, h - 1)
 
-        val expectedHalf = max(18, (w * 0.042f).toInt())
-        val minLineLen = max(14, (expectedHalf * 0.62f).toInt())
-        val maxLineLen = (expectedHalf * 1.45f).toInt()
+        val expectedHalf = max(14, (ref * (if (isLandscape) 0.046f else 0.040f)).toInt())
+        val minLineLen = max(11, (expectedHalf * 0.60f).toInt())
+        val maxLineLen = (expectedHalf * 1.48f).toInt()
         val found = ArrayList<TableTile>()
 
         fun overlapsExisting(cx: Int, cy: Int): Boolean {
@@ -1072,7 +1118,7 @@ object LocalGapleReader {
             return QuadEnds(t.pip1, t.pip2, t.tip1X to t.tip1Y, t.tip2X to t.tip2Y)
         }
 
-        val linkDist = max(24f, w * 0.085f)
+        val linkDist = max(20f, min(w, 1080) * 0.085f)
         val openTips = ArrayList<Triple<Int, Int, Int>>() // x, y, pip
         for ((i, t) in tableTiles.withIndex()) {
             var adj1 = false
@@ -1144,10 +1190,11 @@ object LocalGapleReader {
         val pixels = IntArray(w * h)
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val x0 = (w * 0.12f).toInt().coerceIn(0, w - 1)
-        val x1 = (w * 0.88f).toInt().coerceIn(x0, w - 1)
-        val y0 = (h * 0.20f).toInt().coerceIn(0, h - 1)
-        val y1 = (h * 0.71f).toInt().coerceIn(y0, h - 1)
+        val isLandscape = w > h
+        val x0 = (w * (if (isLandscape) 0.18f else 0.12f)).toInt().coerceIn(0, w - 1)
+        val x1 = (w * (if (isLandscape) 0.82f else 0.88f)).toInt().coerceIn(x0, w - 1)
+        val y0 = (h * (if (isLandscape) 0.15f else 0.20f)).toInt().coerceIn(0, h - 1)
+        val y1 = (h * (if (isLandscape) 0.75f else 0.71f)).toInt().coerceIn(y0, h - 1)
 
         fun isBlueSlot(p: Int): Boolean {
             val r = (p shr 16) and 0xFF
@@ -1235,7 +1282,7 @@ object LocalGapleReader {
         val isMyTurn = hand.isNotEmpty() && (hasTimer || (playableCnt >= 1 && dimmedCnt >= 1))
 
         val tableTiles = detectTableTiles(pixels, w, h)
-        val ends = inferOpenEnds(tableTiles, hand, isMyTurn, w)
+        val ends = inferOpenEnds(tableTiles, hand, isMyTurn, min(w, h))
 
         return GapleFrameState(
             hand = hand,
@@ -1487,6 +1534,7 @@ class GapleScreenService : Service() {
     private fun processTick() {
         if (!isBusy.compareAndSet(false, true)) return
         try {
+            syncDisplaySize()
             val bmp = captureFrameBitmap() ?: return
             val state = try {
                 LocalGapleReader.analyze(bmp)
@@ -1560,13 +1608,17 @@ class GapleScreenService : Service() {
         // TAP 1: Tap the chosen card at the bottom hand
         val (cTx, cTy) = toTapPoint(card.rect.centerX(), card.rect.centerY(), bmpW, bmpH)
         updateStatus("Auto-Tap [${card.a}|${card.b}] ($targetEnd)...")
-        GapleAutoTapService.tap(cTx, cTy, 55L)
+        val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 75L)
+        if (!tap1Ok) {
+            updateStatus("Tap 1 gagal — matikan & nyalakan lagi Aksesibilitas 'Gaple Auto 2-3HP'!")
+            return
+        }
 
         // Wait for blue highlight slot(s) to appear on the table felt
         var blueSlots: List<Rect> = emptyList()
         var slotBmpW = bmpW
         var slotBmpH = bmpH
-        for (waitMs in listOf(240L, 180L)) {
+        for (waitMs in listOf(260L, 200L)) {
             try {
                 Thread.sleep(waitMs)
             } catch (_: InterruptedException) {
@@ -1587,7 +1639,7 @@ class GapleScreenService : Service() {
         if (blueSlots.isNotEmpty()) {
             val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
             val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
-            GapleAutoTapService.tap(sTx, sTy, 55L)
+            GapleAutoTapService.tap(sTx, sTy, 75L)
             updateStatus("Selesai Tap [${card.a}|${card.b}] → slot biru ($targetEnd)!")
             lastActedAt = System.currentTimeMillis()
         } else {
@@ -1798,8 +1850,13 @@ class GapleScreenService : Service() {
                     bg.setColor(Color.parseColor("#475569"))
                     bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
                 }
+                !GapleAutoTapService.isReady() -> {
+                    coin.text = "${slot.uppercase()}·${count}\nNO ACC"
+                    bg.setColor(Color.parseColor("#B91C1C"))
+                    bg.setStroke(dp(2), Color.parseColor("#FCA5A5"))
+                }
                 isTurn -> {
-                    coin.text = "${slot.uppercase()}\nTAP!"
+                    coin.text = "${slot.uppercase()}·${count}\nTAP!"
                     bg.setColor(Color.parseColor("#D97706"))
                     bg.setStroke(dp(2), Color.parseColor("#FDE047"))
                 }
@@ -1876,6 +1933,7 @@ class GapleScreenService : Service() {
                 }
 
                 val infoTxt = buildString {
+                    appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
                     appendLine("P1: ${fmtHand("p1")}")
                     appendLine("P2: ${fmtHand("p2")}")
                     val p3h = fmtHand("p3")
@@ -1921,6 +1979,45 @@ class GapleScreenService : Service() {
                     }
                 })
                 box.addView(btnRow)
+
+                if (!GapleAutoTapService.isReady()) {
+                    val accRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(6), 0, 0)
+                    }
+                    accRow.addView(Button(this).apply {
+                        text = "Info Apk (Setelan Terbatas)"
+                        setBackgroundColor(Color.parseColor("#DC2626"))
+                        setTextColor(Color.WHITE)
+                        textSize = 10.5f
+                        setTypeface(null, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+                        setOnClickListener {
+                            try {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = android.net.Uri.parse("package:$packageName")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                })
+                            } catch (_: Exception) {}
+                        }
+                    })
+                    accRow.addView(Button(this).apply {
+                        text = "Buka Aksesibilitas"
+                        setBackgroundColor(Color.parseColor("#0284C7"))
+                        setTextColor(Color.WHITE)
+                        textSize = 10.5f
+                        setTypeface(null, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginStart = dp(6) }
+                        setOnClickListener {
+                            try {
+                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                })
+                            } catch (_: Exception) {}
+                        }
+                    })
+                    box.addView(accRow)
+                }
 
                 val params = WindowManager.LayoutParams(
                     min(dp(336), realDisplayW - dp(20)),
