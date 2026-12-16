@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.3"
+            text = "Gaple Auto 2–3 HP · v1.4"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -1006,27 +1006,27 @@ object LocalGapleReader {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        return r >= 185 && g >= 185 && b >= 185 && (max(r, max(g, b)) - min(r, min(g, b))) <= 38
+        return r >= 170 && g >= 170 && b >= 170 && (max(r, max(g, b)) - min(r, min(g, b))) <= 48
     }
 
     private fun isBrightRedDividerPx(p: Int): Boolean {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        return r >= 160 && (r - g) >= 55 && (r - b) >= 55
+        return r >= 150 && (r - g) >= 48 && (r - b) >= 48
     }
 
     private fun detectTableTiles(pixels: IntArray, w: Int, h: Int): List<TableTile> {
         val isLandscape = w > h
         val ref = min(w, h)
-        val fx0 = (w * (if (isLandscape) 0.22f else 0.14f)).toInt().coerceIn(0, w - 1)
-        val fx1 = (w * (if (isLandscape) 0.78f else 0.86f)).toInt().coerceIn(fx0, w - 1)
-        val fy0 = (h * (if (isLandscape) 0.15f else 0.21f)).toInt().coerceIn(0, h - 1)
-        val fy1 = (h * (if (isLandscape) 0.72f else 0.67f)).toInt().coerceIn(fy0, h - 1)
+        val fx0 = (w * (if (isLandscape) 0.20f else 0.12f)).toInt().coerceIn(0, w - 1)
+        val fx1 = (w * (if (isLandscape) 0.80f else 0.88f)).toInt().coerceIn(fx0, w - 1)
+        val fy0 = (h * (if (isLandscape) 0.13f else 0.185f)).toInt().coerceIn(0, h - 1)
+        val fy1 = (h * (if (isLandscape) 0.74f else 0.70f)).toInt().coerceIn(fy0, h - 1)
 
         val expectedHalf = max(14, (ref * (if (isLandscape) 0.046f else 0.040f)).toInt())
-        val minLineLen = max(11, (expectedHalf * 0.60f).toInt())
-        val maxLineLen = (expectedHalf * 1.48f).toInt()
+        val minLineLen = max(11, (expectedHalf * 0.58f).toInt())
+        val maxLineLen = (expectedHalf * 1.50f).toInt()
         val found = ArrayList<TableTile>()
 
         fun overlapsExisting(cx: Int, cy: Int): Boolean {
@@ -1050,7 +1050,6 @@ object LocalGapleReader {
                     if (len in minLineLen..maxLineLen) {
                         val cx = (sx + x - 1) / 2
                         if (!overlapsExisting(cx, y)) {
-                            // Verify white half above and below
                             val aboveOk = y - expectedHalf / 2 >= 0 && isWhiteTablePx(pixels[(y - max(4, expectedHalf / 4)) * w + cx])
                             val belowOk = y + expectedHalf / 2 < h && isWhiteTablePx(pixels[(y + max(4, expectedHalf / 4)) * w + cx])
                             if (aboveOk && belowOk) {
@@ -1062,7 +1061,7 @@ object LocalGapleReader {
                                 val ry1 = (y + halfH).coerceIn(ry0, h - 1)
                                 val (p1, bg1) = readHalfPip(pixels, w, h, rx0, rx1, ry0, y - 2)
                                 val (p2, bg2) = readHalfPip(pixels, w, h, rx0, rx1, y + 2, ry1)
-                                if (bg1 >= 175 && bg2 >= 175) {
+                                if (bg1 >= 165 && bg2 >= 165) {
                                     found.add(
                                         TableTile(
                                             a = p1,
@@ -1110,7 +1109,7 @@ object LocalGapleReader {
                                 val ry1 = (cy + halfH).coerceIn(ry0, h - 1)
                                 val (p1, bg1) = readHalfPip(pixels, w, h, rx0, x - 2, ry0, ry1)
                                 val (p2, bg2) = readHalfPip(pixels, w, h, x + 2, rx1, ry0, ry1)
-                                if (bg1 >= 175 && bg2 >= 175) {
+                                if (bg1 >= 165 && bg2 >= 165) {
                                     found.add(
                                         TableTile(
                                             a = p1,
@@ -1156,63 +1155,150 @@ object LocalGapleReader {
             return QuadEnds(t.pip1, t.pip2, t.tip1X to t.tip1Y, t.tip2X to t.tip2Y)
         }
 
-        val linkDist = max(20f, min(w, 1080) * 0.085f)
+        val linkDist = max(24f, min(w, 1080) * 0.095f)
+        val dblDist = max(28f, min(w, 1080) * 0.105f)
+        val n = tableTiles.size
+        val adj = Array(n) { HashSet<Int>() }
         val openTips = ArrayList<Triple<Int, Int, Int>>() // x, y, pip
-        for ((i, t) in tableTiles.withIndex()) {
-            var adj1 = false
-            var adj2 = false
-            for ((j, o) in tableTiles.withIndex()) {
-                if (i == j) continue
-                val d1a = hypot((t.tip1X - o.tip1X).toDouble(), (t.tip1Y - o.tip1Y).toDouble())
-                val d1b = hypot((t.tip1X - o.tip2X).toDouble(), (t.tip1Y - o.tip2Y).toDouble())
-                if (min(d1a, d1b) <= linkDist) adj1 = true
 
-                val d2a = hypot((t.tip2X - o.tip1X).toDouble(), (t.tip2Y - o.tip1Y).toDouble())
-                val d2b = hypot((t.tip2X - o.tip2X).toDouble(), (t.tip2Y - o.tip2Y).toDouble())
-                if (min(d2a, d2b) <= linkDist) adj2 = true
+        for (i in 0 until n) {
+            val t = tableTiles[i]
+            val isDouble = t.a == t.b
+            if (isDouble) {
+                var neighborCount = 0
+                val cx = t.rect.centerX()
+                val cy = t.rect.centerY()
+                for (j in 0 until n) {
+                    if (i == j) continue
+                    val o = tableTiles[j]
+                    val sharesPip = (o.a == t.a || o.b == t.a)
+                    val d1 = hypot((cx - o.tip1X).toDouble(), (cy - o.tip1Y).toDouble())
+                    val d2 = hypot((cx - o.tip2X).toDouble(), (cy - o.tip2Y).toDouble())
+                    val dc = hypot((cx - o.rect.centerX()).toDouble(), (cy - o.rect.centerY()).toDouble())
+                    if (min(d1, min(d2, dc)) <= dblDist && (sharesPip || min(d1, d2) <= linkDist * 0.78f)) {
+                        neighborCount++
+                        adj[i].add(j)
+                        adj[j].add(i)
+                    }
+                }
+                if (neighborCount <= 1) {
+                    openTips.add(Triple(cx, cy, t.a))
+                    if (neighborCount == 0) openTips.add(Triple(cx, cy, t.a))
+                }
+            } else {
+                var adj1 = false
+                var adj2 = false
+                for (j in 0 until n) {
+                    if (i == j) continue
+                    val o = tableTiles[j]
+                    val oIsDbl = o.a == o.b
+
+                    val d1a = hypot((t.tip1X - o.tip1X).toDouble(), (t.tip1Y - o.tip1Y).toDouble())
+                    val d1b = hypot((t.tip1X - o.tip2X).toDouble(), (t.tip1Y - o.tip2Y).toDouble())
+                    val d1c = if (oIsDbl) hypot((t.tip1X - o.rect.centerX()).toDouble(), (t.tip1Y - o.rect.centerY()).toDouble()) else Double.MAX_VALUE
+                    val minD1 = min(d1a, min(d1b, d1c))
+                    val match1 = (o.a == t.pip1 || o.b == t.pip1)
+                    if (minD1 <= linkDist && (match1 || minD1 <= linkDist * 0.65f)) {
+                        adj1 = true
+                        adj[i].add(j)
+                        adj[j].add(i)
+                    }
+
+                    val d2a = hypot((t.tip2X - o.tip1X).toDouble(), (t.tip2Y - o.tip1Y).toDouble())
+                    val d2b = hypot((t.tip2X - o.tip2X).toDouble(), (t.tip2Y - o.tip2Y).toDouble())
+                    val d2c = if (oIsDbl) hypot((t.tip2X - o.rect.centerX()).toDouble(), (t.tip2Y - o.rect.centerY()).toDouble()) else Double.MAX_VALUE
+                    val minD2 = min(d2a, min(d2b, d2c))
+                    val match2 = (o.a == t.pip2 || o.b == t.pip2)
+                    if (minD2 <= linkDist && (match2 || minD2 <= linkDist * 0.65f)) {
+                        adj2 = true
+                        adj[i].add(j)
+                        adj[j].add(i)
+                    }
+                }
+                if (!adj1) openTips.add(Triple(t.tip1X, t.tip1Y, t.pip1))
+                if (!adj2) openTips.add(Triple(t.tip2X, t.tip2Y, t.pip2))
             }
-            if (!adj1) openTips.add(Triple(t.tip1X, t.tip1Y, t.pip1))
-            if (!adj2) openTips.add(Triple(t.tip2X, t.tip2Y, t.pip2))
         }
 
-        if (openTips.size < 2) {
-            val sorted = tableTiles.sortedBy { it.rect.centerY() }
-            val topT = sorted.first()
-            val botT = sorted.last()
-            return QuadEnds(topT.pip1, botT.pip2, topT.tip1X to topT.tip1Y, botT.tip2X to botT.tip2Y)
-        }
-
-        openTips.sortBy { it.second }
-        val topTip = openTips.first()
-        val botTip = openTips.last()
-        var eTop = topTip.third
-        var eBot = botTip.third
-
-        // Self-check against playable vs dimmed hand cards during our turn
-        if (isMyTurn && hand.isNotEmpty()) {
+        // If our turn & playable/dimmed cards are known, find exact matching endpoint pair first when >2 openTips
+        if (isMyTurn && hand.isNotEmpty() && openTips.size >= 2) {
             val playable = hand.filter { it.playable }
             val dimmed = hand.filter { !it.playable }
-            val currentFits = playable.all { (it.a == eTop || it.b == eTop || it.a == eBot || it.b == eBot) } &&
-                dimmed.none { (it.a == eTop || it.b == eTop || it.a == eBot || it.b == eBot) }
-            if (!currentFits && openTips.size > 2) {
-                for (i in openTips.indices) {
-                    for (j in (i + 1) until openTips.size) {
-                        val a = openTips[i].third
-                        val b = openTips[j].third
-                        val ok = playable.all { it.a == a || it.b == a || it.a == b || it.b == b } &&
-                            dimmed.none { it.a == a || it.b == a || it.a == b || it.b == b }
-                        if (ok) {
-                            return QuadEnds(
-                                a, b,
-                                openTips[i].first to openTips[i].second,
-                                openTips[j].first to openTips[j].second
-                            )
+            var bestPair: Pair<Triple<Int, Int, Int>, Triple<Int, Int, Int>>? = null
+            var bestSpan = -1.0
+            for (i in openTips.indices) {
+                for (j in (i + 1) until openTips.size) {
+                    val a = openTips[i].third
+                    val b = openTips[j].third
+                    val ok = playable.all { it.a == a || it.b == a || it.a == b || it.b == b } &&
+                        dimmed.none { it.a == a || it.b == a || it.a == b || it.b == b }
+                    if (ok) {
+                        val span = hypot((openTips[i].first - openTips[j].first).toDouble(), (openTips[i].second - openTips[j].second).toDouble())
+                        if (span > bestSpan) {
+                            bestSpan = span
+                            bestPair = openTips[i] to openTips[j]
                         }
                     }
                 }
             }
+            if (bestPair != null) {
+                val (pA, pB) = if (bestPair.first.second <= bestPair.second.second) bestPair.first to bestPair.second else bestPair.second to bestPair.first
+                return QuadEnds(pA.third, pB.third, pA.first to pA.second, pB.first to pB.second)
+            }
         }
-        return QuadEnds(eTop, eBot, topTip.first to topTip.second, botTip.first to botTip.second)
+
+        if (openTips.size == 2) {
+            openTips.sortBy { it.second }
+            val topTip = openTips[0]
+            val botTip = openTips[1]
+            return QuadEnds(topTip.third, botTip.third, topTip.first to topTip.second, botTip.first to botTip.second)
+        }
+
+        if (openTips.size > 2) {
+            // Find the two tips in openTips belonging to the largest connected snake chain (or farthest apart)
+            val compId = IntArray(n) { -1 }
+            val compSizes = HashMap<Int, Int>()
+            var cid = 0
+            for (i in 0 until n) {
+                if (compId[i] != -1) continue
+                val q = ArrayDeque<Int>()
+                q.add(i)
+                compId[i] = cid
+                var cnt = 0
+                while (q.isNotEmpty()) {
+                    val cur = q.removeFirst()
+                    cnt++
+                    for (nxt in adj[cur]) {
+                        if (compId[nxt] == -1) {
+                            compId[nxt] = cid
+                            q.add(nxt)
+                        }
+                    }
+                }
+                compSizes[cid] = cnt
+                cid++
+            }
+            val mainComp = compSizes.maxByOrNull { it.value }?.key ?: 0
+            val mainTips = openTips.filter { tip ->
+                val ownerIdx = tableTiles.indexOfFirst { t ->
+                    (t.tip1X == tip.first && t.tip1Y == tip.second) ||
+                        (t.tip2X == tip.first && t.tip2Y == tip.second) ||
+                        (t.rect.centerX() == tip.first && t.rect.centerY() == tip.second)
+                }
+                ownerIdx >= 0 && compId[ownerIdx] == mainComp
+            }
+            val pool = if (mainTips.size >= 2) mainTips else openTips
+            val sortedPool = pool.sortedWith(compareBy({ it.second }, { it.first }))
+            val topTip = sortedPool.first()
+            val botTip = sortedPool.last()
+            return QuadEnds(topTip.third, botTip.third, topTip.first to topTip.second, botTip.first to botTip.second)
+        }
+
+        // Fallback when graph has a cycle or <2 open tips
+        val sorted = tableTiles.sortedBy { it.rect.centerY() }
+        val topT = sorted.first()
+        val botT = sorted.last()
+        return QuadEnds(topT.pip1, botT.pip2, topT.tip1X to topT.tip1Y, botT.tip2X to botT.tip2Y)
     }
 
     private data class QuadEnds(
@@ -2065,6 +2151,14 @@ class GapleScreenService : Service() {
                     return out.joinToString(" ")
                 }
 
+                val oppEst = if (dec != null && !dec.isNull("oppEstimatedCount")) dec.optInt("oppEstimatedCount", -1) else -1
+                val exactOpp = dec?.optBoolean("exactOppHand", false) == true
+                val domArr = dec?.optJSONArray("teamDominantPips")
+                val domList = ArrayList<String>()
+                if (domArr != null) {
+                    for (i in 0 until domArr.length()) domList.add(domArr.optInt(i).toString())
+                }
+
                 val infoTxt = buildString {
                     appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
                     appendLine("Sinkron Server: $lastSyncDebug")
@@ -2073,6 +2167,10 @@ class GapleScreenService : Service() {
                     appendLine("P2: ${fmtHand("p2")}")
                     val p3h = fmtHand("p3")
                     if (p3h != "-") appendLine("P3: $p3h")
+                    if (oppEst >= 0) {
+                        appendLine("Sisa Kartu Lawan: $oppEst kartu${if (exactOpp) " (PASTI!)" else ""}")
+                    }
+                    appendLine("Angka Terbanyak Tim: ${if (domList.isEmpty()) "-" else domList.joinToString(", ")}")
                     appendLine("Angka Kosong di Lawan: ${if (emptyList.isEmpty()) "Belum ada" else emptyList.joinToString(", ")}")
                     if (bestObj != null) {
                         appendLine("Saran: [${bestObj.optString("tile")}] → ${bestObj.optString("reason")}")
