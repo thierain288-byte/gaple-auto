@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.6"
+            text = "Gaple Auto 2–3 HP · v1.8"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -868,14 +868,15 @@ object LocalGapleReader {
         return pips to bgLum
     }
 
-    private fun detectBottomTurnTimer(pixels: IntArray, w: Int, h: Int): Boolean {
+    private fun detectBottomTurnTimer(pixels: IntArray, w: Int, h: Int, handBotY: Int?): Boolean {
         val isLandscape = w > h
         val ref = min(w, h)
-        val y0 = (h * (if (isLandscape) 0.78f else 0.82f)).toInt().coerceIn(0, h - 1)
-        val y1 = (h * (if (isLandscape) 0.98f else 0.95f)).toInt().coerceIn(y0, h - 1)
-        val x0 = (w * (if (isLandscape) 0.55f else 0.32f)).toInt().coerceIn(0, w - 1)
-        val x1 = (w * (if (isLandscape) 0.88f else 0.68f)).toInt().coerceIn(x0, w - 1)
-        val minRun = max(12, (ref * 0.022f).toInt())
+        val baseY0 = (h * (if (isLandscape) 0.75f else 0.79f)).toInt()
+        val y0 = (if (!isLandscape && handBotY != null) max(baseY0, handBotY + 2) else baseY0).coerceIn(0, h - 1)
+        val y1 = (h * (if (isLandscape) 0.985f else 0.965f)).toInt().coerceIn(y0, h - 1)
+        val x0 = (w * (if (isLandscape) 0.50f else 0.25f)).toInt().coerceIn(0, w - 1)
+        val x1 = (w * (if (isLandscape) 0.92f else 0.75f)).toInt().coerceIn(x0, w - 1)
+        val minRun = max(10, (ref * 0.018f).toInt())
         var barRows = 0
 
         for (y in y0..y1) {
@@ -887,7 +888,7 @@ object LocalGapleReader {
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                val isBar = (g > 140 && b < 95 && (g - b) > 70) || (r > 185 && g > 110 && b < 90)
+                val isBar = (g > 130 && g > b + 52 && r < g + 35) || (r > 180 && g > 70 && b < 90)
                 if (isBar) {
                     run += 1
                     if (run > maxRun) maxRun = run
@@ -908,8 +909,8 @@ object LocalGapleReader {
         val ref = min(w, h)
         val yStart = (h * (if (isLandscape) 0.72f else 0.66f)).toInt().coerceIn(0, h - 1)
         val yEnd = (h * (if (isLandscape) 0.985f else 0.885f)).toInt().coerceIn(yStart, h - 1)
-        val xScan0 = (w * (if (isLandscape) 0.26f else 0.12f)).toInt().coerceIn(0, w - 1)
-        val xScan1 = (w * (if (isLandscape) 0.70f else 0.88f)).toInt().coerceIn(xScan0, w - 1)
+        val xScan0 = (w * (if (isLandscape) 0.22f else 0.08f)).toInt().coerceIn(0, w - 1)
+        val xScan1 = (w * (if (isLandscape) 0.72f else 0.92f)).toInt().coerceIn(xScan0, w - 1)
         val rowThresh = max(10, (ref * 0.032f).toInt())
         val minBandH = max(22, (h * (if (isLandscape) 0.06f else 0.04f)).toInt())
 
@@ -946,10 +947,10 @@ object LocalGapleReader {
         val segs = ArrayList<Pair<Int, Int>>()
         var inSeg = false
         var sx = 0
-        val segX0 = (w * (if (isLandscape) 0.24f else 0.06f)).toInt().coerceIn(0, w - 1)
-        val segX1 = (w * (if (isLandscape) 0.70f else 0.94f)).toInt().coerceIn(segX0, w - 1)
-        val minCardW = max(16, (ref * 0.042f).toInt())
-        val maxCardW = (ref * 0.16f).toInt()
+        val segX0 = (w * (if (isLandscape) 0.22f else 0.04f)).toInt().coerceIn(0, w - 1)
+        val segX1 = (w * (if (isLandscape) 0.72f else 0.96f)).toInt().coerceIn(segX0, w - 1)
+        val minCardW = max(16, (ref * 0.040f).toInt())
+        val maxCardW = (ref * 0.155f).toInt()
 
         fun addSegment(segStart: Int, segEnd: Int) {
             val cw = segEnd - segStart + 1
@@ -1004,7 +1005,7 @@ object LocalGapleReader {
         if (inSeg) {
             addSegment(sx, segX1)
         }
-        if (segs.isEmpty() || segs.size > 6) return emptyList()
+        if (segs.isEmpty() || segs.size > 7) return emptyList()
 
         val y0List = ArrayList<Int>(segs.size)
         val y1List = ArrayList<Int>(segs.size)
@@ -1559,10 +1560,9 @@ object LocalGapleReader {
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val hand = detectHand(pixels, w, h)
-        val hasTimer = detectBottomTurnTimer(pixels, w, h)
-        val playableCnt = hand.count { it.playable }
-        val dimmedCnt = hand.count { !it.playable }
-        val isMyTurn = hand.isNotEmpty() && (hasTimer || (playableCnt >= 1 && dimmedCnt >= 1))
+        val handBotY = hand.maxOfOrNull { it.rect.bottom }
+        val hasTimer = detectBottomTurnTimer(pixels, w, h, handBotY)
+        val isMyTurn = hand.isNotEmpty() && hasTimer
 
         val handTopY = hand.minOfOrNull { it.rect.top }
         val tableTiles = detectTableTiles(pixels, w, h, handTopY)
@@ -1628,6 +1628,7 @@ class GapleScreenService : Service() {
     @Volatile private var lastActedTurnKey = ""
     @Volatile private var lastActedAt = 0L
     @Volatile private var latestDecisionJson: JSONObject? = null
+    @Volatile private var latestActiveTurnSlot: String = ""
     @Volatile private var latestFrameState: GapleFrameState? = null
     @Volatile private var lastSyncDebug = "Menunggu..."
     @Volatile private var lastTapDebug = "Belum tap"
@@ -2074,9 +2075,15 @@ class GapleScreenService : Service() {
         if (dec != null) {
             val recTile = dec.optString("tile", "")
             val recEnd = dec.optString("targetEnd", "auto")
+            val targetPip = if (dec.has("targetPip") && !dec.isNull("targetPip")) dec.optInt("targetPip", -1) else -1
             val match = candidates.firstOrNull { it.code == recTile }
             if (match != null) {
-                return Triple(match, recEnd, true)
+                val resolvedEnd = when {
+                    targetPip in 0..6 && state.topEndPip == targetPip && state.bottomEndPip != targetPip -> "top"
+                    targetPip in 0..6 && state.bottomEndPip == targetPip && state.topEndPip != targetPip -> "bottom"
+                    else -> recEnd
+                }
+                return Triple(match, resolvedEnd, true)
             }
         }
 
@@ -2130,6 +2137,11 @@ class GapleScreenService : Service() {
             if (code in 200..299) {
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = JSONObject(txt)
+                latestActiveTurnSlot = if (obj.has("activeTurnSlot") && !obj.isNull("activeTurnSlot")) {
+                    obj.optString("activeTurnSlot", "")
+                } else {
+                    ""
+                }
                 val decObj = obj.optJSONObject("decisions")?.optJSONObject(slot)
                 if (decObj != null) {
                     latestDecisionJson = decObj
@@ -2144,6 +2156,7 @@ class GapleScreenService : Service() {
                 lastSyncDebug = "HTTP $code"
             }
             conn.disconnect()
+            updateCoinUi()
             return gotDecision
         } catch (e: Exception) {
             lastSyncDebug = "Gagal: ${e.javaClass.simpleName}"
@@ -2244,6 +2257,7 @@ class GapleScreenService : Service() {
         val modeLabel = dec?.optString("activeMode", "2HP") ?: "2HP"
         val isTurn = st?.isMyTurn == true
         val count = st?.hand?.size ?: 0
+        val activeTurn = latestActiveTurnSlot.lowercase()
 
         val apply = {
             when {
@@ -2258,9 +2272,21 @@ class GapleScreenService : Service() {
                     bg.setStroke(dp(2), Color.parseColor("#FCA5A5"))
                 }
                 isTurn -> {
-                    coin.text = "${slot.uppercase()}·${count}\nTAP!"
+                    val modeShort = modeLabel.replace("P", "")
+                    coin.text = "${slot.uppercase()}·${count}\nTAP $modeShort"
                     bg.setColor(Color.parseColor("#D97706"))
                     bg.setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
+                activeTurn == "p1" || activeTurn == "p2" || activeTurn == "p3" -> {
+                    val turnBadge = if (activeTurn == slot) "TIM" else "TIM ${activeTurn.uppercase()}"
+                    coin.text = "${slot.uppercase()}·${count}\n$turnBadge"
+                    bg.setColor(Color.parseColor("#0284C7"))
+                    bg.setStroke(dp(2), Color.parseColor("#7DD3FC"))
+                }
+                activeTurn == "opp" && count > 0 -> {
+                    coin.text = "${slot.uppercase()}·${count}\nLAWAN"
+                    bg.setColor(Color.parseColor("#6D28D9"))
+                    bg.setStroke(dp(2), Color.parseColor("#DDD6FE"))
                 }
                 count > 0 -> {
                     coin.text = "${slot.uppercase()}·${count}\n$modeLabel"
@@ -2336,6 +2362,20 @@ class GapleScreenService : Service() {
 
                 val oppEst = if (dec != null && !dec.isNull("oppEstimatedCount")) dec.optInt("oppEstimatedCount", -1) else -1
                 val exactOpp = dec?.optBoolean("exactOppHand", false) == true
+                val nextMate = if (dec != null && !dec.isNull("nextTeammateSlot")) dec.optString("nextTeammateSlot", "") else ""
+                val nextIsOppKnown = dec != null && dec.has("nextIsOpponent") && !dec.isNull("nextIsOpponent")
+                val nextIsOpp = nextIsOppKnown && dec?.optBoolean("nextIsOpponent", false) == true
+                val turnTxt = when (latestActiveTurnSlot.lowercase()) {
+                    "p1", "p2", "p3" -> "TIM ${latestActiveTurnSlot.uppercase()}"
+                    "opp" -> "LAWAN"
+                    else -> "Menunggu meja"
+                }
+                val nextSeatTxt = when {
+                    !nextIsOppKnown -> "Membaca urutan kursi..."
+                    nextIsOpp -> "LAWAN (Tekan & Kunci!)"
+                    nextMate.isNotBlank() -> "TIM ${nextMate.uppercase()} (Oper langsung)"
+                    else -> "TIM SEBELAH"
+                }
                 val domArr = dec?.optJSONArray("teamDominantPips")
                 val domList = ArrayList<String>()
                 if (domArr != null) {
@@ -2344,6 +2384,8 @@ class GapleScreenService : Service() {
 
                 val infoTxt = buildString {
                     appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
+                    appendLine("Giliran Meja: $turnTxt")
+                    appendLine("Kursi Berikutnya: $nextSeatTxt")
                     appendLine("Sinkron Server: $lastSyncDebug")
                     appendLine("Tap Terakhir: $lastTapDebug")
                     appendLine("P1: ${fmtHand("p1")}")
