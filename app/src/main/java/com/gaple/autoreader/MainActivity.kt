@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.4"
+            text = "Gaple Auto 2–3 HP · v1.5"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -596,8 +596,8 @@ class GapleAutoTapService : AccessibilityService() {
             lineTo(sx1 + (sx2 - sx1) * 0.15f, sy1 + (sy2 - sy1) * 0.15f)
             lineTo(sx2, sy2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(180L, 600L))
-        return dispatchPathGesture(stroke, 1300L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(110L, 900L))
+        return dispatchPathGesture(stroke, (durationMs + 1000L).coerceAtLeast(1300L))
     }
 
     private fun dispatchPathGesture(stroke: GestureDescription.StrokeDescription, waitMs: Long): Boolean {
@@ -1453,6 +1453,7 @@ class GapleScreenService : Service() {
     private var roomCode = "7788"
     private var slot = "p1"
     @Volatile private var autoTapEnabled = true
+    @Volatile private var dragDurationMs = 320L
 
     private var capWidth = 720
     private var capHeight = 1600
@@ -1518,6 +1519,9 @@ class GapleScreenService : Service() {
                 slot = intent.getStringExtra(EXTRA_SLOT) ?: "p1"
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
                 autoTapEnabled = intent.getBooleanExtra(EXTRA_AUTO_TAP, true)
+                dragDurationMs = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
+                    .getLong("dragSpeedMs", 320L)
+                    .coerceIn(120L, 800L)
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1807,7 +1811,7 @@ class GapleScreenService : Service() {
             val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
             val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
             showTapMarker(sTx, sTy, "#CC00E5FF")
-            val dragOk = GapleAutoTapService.drag(cTx, cTy, sTx, sTy, 320L)
+            val dragOk = GapleAutoTapService.drag(cTx, cTy, sTx, sTy, dragDurationMs)
             try { Thread.sleep(240L) } catch (_: InterruptedException) { return }
             val afterDragBmp = captureFrameBitmap()
             val afterDragState = if (afterDragBmp != null) {
@@ -1858,7 +1862,7 @@ class GapleScreenService : Service() {
             return
         }
 
-        val dragOk = GapleAutoTapService.drag(cTx, cTy, targetPt.first, targetPt.second, 260L)
+        val dragOk = GapleAutoTapService.drag(cTx, cTy, targetPt.first, targetPt.second, dragDurationMs)
         lastTapDebug = "[${card.a}|${card.b}] T1=OK slots=0 drag=$dragOk"
         updateStatus("Geser [${card.a}|${card.b}] ke meja...")
         lastActedAt = System.currentTimeMillis()
@@ -2183,6 +2187,70 @@ class GapleScreenService : Service() {
                     textSize = 11.5f
                     setPadding(0, dp(6), 0, dp(8))
                 })
+
+                fun setDragSpeed(ms: Long) {
+                    val clamped = ms.coerceIn(120L, 800L)
+                    dragDurationMs = clamped
+                    getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putLong("dragSpeedMs", clamped)
+                        .apply()
+                    showInfoPanel()
+                }
+
+                val speedTag = when {
+                    dragDurationMs <= 200L -> "Cepat"
+                    dragDurationMs <= 420L -> "Normal"
+                    else -> "Lambat"
+                }
+
+                box.addView(TextView(this).apply {
+                    text = "Kecepatan Geser Kartu: ${dragDurationMs} ms ($speedTag)"
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(0, dp(2), 0, dp(4))
+                })
+
+                val presetRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 0, 0, dp(6))
+                }
+                fun addPresetBtn(label: String, targetMs: Long, isActive: Boolean, marginStartDp: Int = 0) {
+                    presetRow.addView(Button(this).apply {
+                        text = label
+                        setBackgroundColor(Color.parseColor(if (isActive) "#0284C7" else "#1E293B"))
+                        setTextColor(Color.WHITE)
+                        textSize = 10.5f
+                        setTypeface(null, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                            if (marginStartDp > 0) marginStart = dp(marginStartDp)
+                        }
+                        setOnClickListener { setDragSpeed(targetMs) }
+                    })
+                }
+                addPresetBtn("Cepat", 160L, dragDurationMs <= 200L, 0)
+                addPresetBtn("Normal", 320L, dragDurationMs in 201L..420L, 4)
+                addPresetBtn("Lambat", 580L, dragDurationMs > 420L, 4)
+                presetRow.addView(Button(this).apply {
+                    text = "-40"
+                    setBackgroundColor(Color.parseColor("#334155"))
+                    setTextColor(Color.WHITE)
+                    textSize = 10.5f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(34), 0.7f).apply { marginStart = dp(4) }
+                    setOnClickListener { setDragSpeed(dragDurationMs - 40L) }
+                })
+                presetRow.addView(Button(this).apply {
+                    text = "+40"
+                    setBackgroundColor(Color.parseColor("#334155"))
+                    setTextColor(Color.WHITE)
+                    textSize = 10.5f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(34), 0.7f).apply { marginStart = dp(4) }
+                    setOnClickListener { setDragSpeed(dragDurationMs + 40L) }
+                })
+                box.addView(presetRow)
 
                 val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 btnRow.addView(Button(this).apply {
