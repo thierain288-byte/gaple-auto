@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.8"
+            text = "Gaple Auto 2–3 HP · v1.9"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -1080,7 +1080,7 @@ object LocalGapleReader {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        if (r >= 196 && g >= 196 && b >= 196 && (max(r, max(g, b)) - min(r, min(g, b))) <= 48) {
+        if (r >= 182 && g >= 182 && b >= 182 && (max(r, max(g, b)) - min(r, min(g, b))) <= 52) {
             return true
         }
         if (r >= 125 && (r - g) >= 24 && (r - b) >= 16) {
@@ -1468,23 +1468,24 @@ object LocalGapleReader {
         val bottomPos: Pair<Int, Int>?
     )
 
-    fun detectBlueSlots(bmp: Bitmap): List<Rect> {
+    fun detectBlueSlots(bmp: Bitmap, handTopY: Int? = null): List<Rect> {
         val w = bmp.width
         val h = bmp.height
         val pixels = IntArray(w * h)
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val isLandscape = w > h
-        val x0 = (w * (if (isLandscape) 0.18f else 0.12f)).toInt().coerceIn(0, w - 1)
-        val x1 = (w * (if (isLandscape) 0.82f else 0.88f)).toInt().coerceIn(x0, w - 1)
-        val y0 = (h * (if (isLandscape) 0.15f else 0.20f)).toInt().coerceIn(0, h - 1)
-        val y1 = (h * (if (isLandscape) 0.75f else 0.71f)).toInt().coerceIn(y0, h - 1)
+        val x0 = (w * (if (isLandscape) 0.16f else 0.10f)).toInt().coerceIn(0, w - 1)
+        val x1 = (w * (if (isLandscape) 0.84f else 0.90f)).toInt().coerceIn(x0, w - 1)
+        val y0 = (h * (if (isLandscape) 0.14f else 0.18f)).toInt().coerceIn(0, h - 1)
+        val baseY1 = (h * (if (isLandscape) 0.77f else 0.78f)).toInt()
+        val y1 = (if (handTopY != null) min(baseY1, handTopY - 4) else baseY1).coerceIn(y0, h - 1)
 
         fun isBlueSlot(p: Int): Boolean {
             val r = (p shr 16) and 0xFF
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
-            return b >= 145 && (b - r) >= 65 && (b - g) >= 25
+            return b >= 132 && (b - r) >= 52 && (b - g) >= 8
         }
 
         val step = 2
@@ -1650,7 +1651,7 @@ class GapleScreenService : Service() {
             if (!isBusy.get()) {
                 loopExecutor.execute { processTick() }
             }
-            mainHandler.postDelayed(this, 300L)
+            mainHandler.postDelayed(this, 220L)
         }
     }
 
@@ -1907,7 +1908,7 @@ class GapleScreenService : Service() {
 
     private fun handleAutoTapTurn(initialTurnKey: String) {
         try {
-            Thread.sleep(220L)
+            Thread.sleep(90L)
         } catch (_: InterruptedException) {
             return
         }
@@ -1950,24 +1951,26 @@ class GapleScreenService : Service() {
             return
         }
 
-        // TAP 1: Stationary tap on chosen card
+        // TAP 1: Stationary tap to select/lift the chosen card
         val (cTx, cTy) = toTapPoint(card.rect.centerX(), card.rect.centerY(), bmpW, bmpH)
         showTapMarker(cTx, cTy, "#CCFFEB3B")
         updateStatus("Auto-Tap [${card.a}|${card.b}] ($targetEnd)...")
-        val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 115L)
+        val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 90L)
         if (!tap1Ok) {
             lastTapDebug = "Tap1 GAGAL (${GapleAutoTapService.lastError}) @(${cTx.toInt()},${cTy.toInt()})"
             updateStatus("Tap 1 gagal: ${GapleAutoTapService.lastError}")
             return
         }
 
-        // Wait for blue highlight slot(s) on the table felt
+        // Wait for blue highlight slot(s) on the table felt (paced smoothly by dragDurationMs)
         var blueSlots: List<Rect> = emptyList()
         var slotBmpW = bmpW
         var slotBmpH = bmpH
-        for (waitMs in listOf(220L, 180L, 180L)) {
+        val freshHandTopY = freshState.hand.minOfOrNull { it.rect.top }
+        val slotPollWait = (dragDurationMs / 3L).coerceIn(95L, 210L)
+        for (attempt in 0 until 3) {
             try {
-                Thread.sleep(waitMs)
+                Thread.sleep(slotPollWait)
             } catch (_: InterruptedException) {
                 return
             }
@@ -1976,7 +1979,7 @@ class GapleScreenService : Service() {
             slotBmpW = sBmp.width
             slotBmpH = sBmp.height
             blueSlots = try {
-                LocalGapleReader.detectBlueSlots(sBmp)
+                LocalGapleReader.detectBlueSlots(sBmp, freshHandTopY)
             } finally {
                 sBmp.recycle()
             }
@@ -1987,19 +1990,21 @@ class GapleScreenService : Service() {
             val pickedSlot = pickBlueSlot(blueSlots, freshState, targetEnd)
             val (sTx, sTy) = toTapPoint(pickedSlot.centerX(), pickedSlot.centerY(), slotBmpW, slotBmpH)
             showTapMarker(sTx, sTy, "#CC00E5FF")
-            val dragOk = GapleAutoTapService.drag(cTx, cTy, sTx, sTy, dragDurationMs)
-            try { Thread.sleep(240L) } catch (_: InterruptedException) { return }
-            val afterDragBmp = captureFrameBitmap()
-            val afterDragState = if (afterDragBmp != null) {
-                try { LocalGapleReader.analyze(afterDragBmp) } finally { afterDragBmp.recycle() }
+            val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 90L)
+            val verifyWait = (dragDurationMs / 3L).coerceIn(110L, 230L)
+            try { Thread.sleep(verifyWait) } catch (_: InterruptedException) { return }
+            val afterTapBmp = captureFrameBitmap()
+            val afterTapState = if (afterTapBmp != null) {
+                try { LocalGapleReader.analyze(afterTapBmp) } finally { afterTapBmp.recycle() }
             } else null
-            if (afterDragState != null && afterDragState.isMyTurn && afterDragState.hand.size >= freshState.hand.size) {
-                val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
-                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Drag=$dragOk + Tap2=$tap2Ok"
+            if (afterTapState != null && afterTapState.isMyTurn && afterTapState.hand.size >= freshState.hand.size) {
+                val liftedY = (cTy - dp(16).toFloat()).coerceAtLeast(8f)
+                val dragOk = GapleAutoTapService.drag(cTx, liftedY, sTx, sTy, dragDurationMs)
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Tap2=$tap2Ok + Drag=$dragOk"
             } else {
-                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser->$targetEnd ($dragOk)"
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Tap2->$targetEnd ($tap2Ok)"
             }
-            updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] → slot biru ($targetEnd)!")
+            updateStatus("[$sourceTag] Main [${card.a}|${card.b}] → slot biru ($targetEnd)!")
             lastActedAt = System.currentTimeMillis()
             return
         }
