@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v1.5"
+            text = "Gaple Auto 2–3 HP · v1.6"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -699,7 +699,7 @@ object LocalGapleReader {
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
         return if (bgLum >= 160) {
-            r > 140 && (r - g) > 50 && (r - b) > 50
+            r > 135 && (r - g) > 42 && (r - b) > 36
         } else {
             r > 55 && (r - g) > 22 && (r - b) > 20
         }
@@ -712,85 +712,158 @@ object LocalGapleReader {
         val ly1 = y1.coerceIn(ly0, h - 1)
         if (lx1 - lx0 < 8 || ly1 - ly0 < 8) return 0 to 240
 
+        val ix0 = min(lx1, lx0 + 2)
+        val ix1 = max(ix0, lx1 - 2)
+        val iy0 = min(ly1, ly0 + 2)
+        val iy1 = max(iy0, ly1 - 2)
+
         val lums = ArrayList<Int>(48)
-        for (x in listOf(min(lx1, lx0 + 3), max(lx0, lx1 - 3))) {
-            var y = ly0 + 3
-            while (y <= ly1 - 3) {
+        for (x in listOf(min(ix1, ix0 + 1), (ix0 + ix1) / 2, max(ix0, ix1 - 1))) {
+            var y = iy0 + 1
+            while (y <= iy1) {
                 val p = pixels[y * w + x]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                lums.add((r + g + b) / 3)
+                if (abs(r - g) < 30 && abs(g - b) < 30) {
+                    lums.add((r + g + b) / 3)
+                }
                 y += 3
             }
         }
-        val bgLum = if (lums.isNotEmpty()) {
-            lums.sorted()[lums.size / 2]
-        } else 240
-
-        var totR = 0
-        var totP = 0
-        for (y in (ly0 + 2)..max(ly0 + 2, ly1 - 2)) {
-            val rowOff = y * w
-            for (x in (lx0 + 2)..max(lx0 + 2, lx1 - 2)) {
-                totP += 1
-                if (isRedPipPixel(pixels[rowOff + x], bgLum)) totR += 1
+        if (lums.isEmpty()) {
+            var y = iy0 + 2
+            while (y <= iy1) {
+                val p = pixels[y * w + min(ix1, ix0 + 2)]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                lums.add((r + g + b) / 3)
+                y += 4
             }
         }
-        if (totR <= max(4, (totP * 0.012f).toInt())) {
-            return 0 to bgLum
+        val bgLum = if (lums.isNotEmpty()) lums.sorted()[lums.size / 2] else 230
+
+        val gw = ix1 - ix0 + 1
+        val gh = iy1 - iy0 + 1
+        val vis = BooleanArray(gw * gh)
+        val qx = IntArray(gw * gh)
+        val qy = IntArray(gw * gh)
+        var totR = 0
+        var blobCount = 0
+        var maxBlobW = 0
+        var maxBlobH = 0
+        var firstBlobCx = 0f
+        var firstBlobCy = 0f
+
+        for (y in iy0..iy1) {
+            val rowOff = y * w
+            for (x in ix0..ix1) {
+                if (!isRedPipPixel(pixels[rowOff + x], bgLum)) continue
+                totR += 1
+                val gi = (y - iy0) * gw + (x - ix0)
+                if (vis[gi]) continue
+
+                vis[gi] = true
+                var head = 0
+                var tail = 0
+                qx[tail] = x
+                qy[tail] = y
+                tail++
+
+                var minX = x
+                var maxX = x
+                var minY = y
+                var maxY = y
+
+                while (head < tail) {
+                    val cx = qx[head]
+                    val cy = qy[head]
+                    head++
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxY) maxY = cy
+
+                    for (d in 0 until 4) {
+                        val nx = when (d) { 0 -> cx + 1; 1 -> cx - 1; else -> cx }
+                        val ny = when (d) { 2 -> cy + 1; 3 -> cy - 1; else -> cy }
+                        if (nx in ix0..ix1 && ny in iy0..iy1) {
+                            val ngi = (ny - iy0) * gw + (nx - ix0)
+                            if (!vis[ngi] && isRedPipPixel(pixels[ny * w + nx], bgLum)) {
+                                vis[ngi] = true
+                                qx[tail] = nx
+                                qy[tail] = ny
+                                tail++
+                            }
+                        }
+                    }
+                }
+
+                val bw = maxX - minX + 1
+                val bh = maxY - minY + 1
+                val isDivFrag = (bw >= gw * 0.72f && bh <= 4) || (bh >= gh * 0.72f && bw <= 4)
+                if (tail >= 4 && !isDivFrag) {
+                    blobCount += 1
+                    if (bw > maxBlobW) maxBlobW = bw
+                    if (bh > maxBlobH) maxBlobH = bh
+                    if (blobCount == 1) {
+                        firstBlobCx = (minX + maxX) * 0.5f
+                        firstBlobCy = (minY + maxY) * 0.5f
+                    }
+                }
+            }
         }
 
-        val cw = lx1 - lx0 + 1
-        val ch = ly1 - ly0 + 1
+        if (totR <= max(4, (gw * gh * 0.012f).toInt()) || blobCount == 0) {
+            return 0 to bgLum
+        }
+        if (blobCount == 1 && maxBlobW <= gw * 0.68f && maxBlobH <= gh * 0.68f) {
+            val midX = ix0 + gw * 0.5f
+            val midY = iy0 + gh * 0.5f
+            if (abs(firstBlobCx - midX) <= gw * 0.24f && abs(firstBlobCy - midY) <= gh * 0.24f) {
+                return 1 to bgLum
+            }
+        }
+        if (blobCount in 2..6 && maxBlobW <= gw * 0.44f && maxBlobH <= gh * 0.44f) {
+            return blobCount to bgLum
+        }
 
-        fun zoneRed(fx: Float, fy: Float, rf: Float = 0.085f): Boolean {
-            val px = lx0 + (cw * fx).toInt()
-            val py = ly0 + (ch * fy).toInt()
-            val rx = max(2, (cw * rf).toInt())
-            val ry = max(2, (ch * rf).toInt())
+        fun zoneRed(fx: Float, fy: Float, rf: Float = 0.09f): Boolean {
+            val px = ix0 + (gw * fx).toInt()
+            val py = iy0 + (gh * fy).toInt()
+            val rx = max(2, (gw * rf).toInt())
+            val ry = max(2, (gh * rf).toInt())
             var rc = 0
             var tc = 0
-            for (yy in max(ly0, py - ry)..min(ly1, py + ry)) {
+            for (yy in max(iy0, py - ry)..min(iy1, py + ry)) {
                 val rowOff = yy * w
-                for (xx in max(lx0, px - rx)..min(lx1, px + rx)) {
+                for (xx in max(ix0, px - rx)..min(ix1, px + rx)) {
                     tc += 1
                     if (isRedPipPixel(pixels[rowOff + xx], bgLum)) rc += 1
                 }
             }
-            return tc > 0 && (rc.toFloat() / tc) >= 0.34f
+            return tc > 0 && (rc.toFloat() / tc) >= 0.32f
         }
 
-        val mc = zoneRed(0.50f, 0.50f, 0.058f)
-        val ml = zoneRed(0.28f, 0.50f, 0.080f)
-        val mr = zoneRed(0.72f, 0.50f, 0.080f)
-        val tl = zoneRed(0.27f, 0.25f, 0.100f)
-        val tr = zoneRed(0.73f, 0.25f, 0.100f)
-        val bl = zoneRed(0.27f, 0.75f, 0.100f)
-        val br = zoneRed(0.73f, 0.75f, 0.100f)
-        val tl6 = zoneRed(0.28f, 0.21f, 0.090f)
-        val tr6 = zoneRed(0.72f, 0.21f, 0.090f)
-        val bl6 = zoneRed(0.28f, 0.79f, 0.090f)
-        val br6 = zoneRed(0.72f, 0.79f, 0.090f)
+        val mc = zoneRed(0.50f, 0.50f, 0.065f)
+        val ml = zoneRed(0.24f, 0.50f, 0.085f)
+        val mr = zoneRed(0.76f, 0.50f, 0.085f)
+        val tcZ = zoneRed(0.50f, 0.25f, 0.085f)
+        val bcZ = zoneRed(0.50f, 0.75f, 0.085f)
+        val tl = zoneRed(0.25f, 0.25f, 0.105f)
+        val tr = zoneRed(0.75f, 0.25f, 0.105f)
+        val bl = zoneRed(0.25f, 0.75f, 0.105f)
+        val br = zoneRed(0.75f, 0.75f, 0.105f)
 
         val pips = when {
-            !mc && ml && mr && (tl || tl6) && (tr || tr6) && (bl || bl6) && (br || br6) -> 6
+            !mc && ((ml && mr) || (tcZ && bcZ)) && tl && tr && bl && br -> 6
             mc && tl && tr && bl && br && !ml && !mr -> 5
             !mc && tl && tr && bl && br && !ml && !mr -> 4
             mc && ((tr && bl && !tl && !br) || (tl && br && !tr && !bl)) -> 3
             !mc && ((tr && bl && !tl && !br) || (tl && br && !tr && !bl)) -> 2
             mc && !tl && !tr && !bl && !br -> 1
-            else -> {
-                var c = 0
-                if (tl) c++
-                if (tr) c++
-                if (ml) c++
-                if (mc) c++
-                if (mr) c++
-                if (bl) c++
-                if (br) c++
-                c.coerceIn(0, 6)
-            }
+            else -> blobCount.coerceIn(1, 6)
         }
         return pips to bgLum
     }
@@ -834,7 +907,7 @@ object LocalGapleReader {
         val isLandscape = w > h
         val ref = min(w, h)
         val yStart = (h * (if (isLandscape) 0.72f else 0.66f)).toInt().coerceIn(0, h - 1)
-        val yEnd = (h * (if (isLandscape) 0.985f else 0.86f)).toInt().coerceIn(yStart, h - 1)
+        val yEnd = (h * (if (isLandscape) 0.985f else 0.885f)).toInt().coerceIn(yStart, h - 1)
         val xScan0 = (w * (if (isLandscape) 0.26f else 0.12f)).toInt().coerceIn(0, w - 1)
         val xScan1 = (w * (if (isLandscape) 0.70f else 0.88f)).toInt().coerceIn(xScan0, w - 1)
         val rowThresh = max(10, (ref * 0.032f).toInt())
@@ -1002,81 +1075,118 @@ object LocalGapleReader {
         return out
     }
 
-    private fun isWhiteTablePx(p: Int): Boolean {
+    private fun isTableCardFacePx(p: Int): Boolean {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        return r >= 170 && g >= 170 && b >= 170 && (max(r, max(g, b)) - min(r, min(g, b))) <= 48
+        if (r >= 196 && g >= 196 && b >= 196 && (max(r, max(g, b)) - min(r, min(g, b))) <= 48) {
+            return true
+        }
+        if (r >= 125 && (r - g) >= 24 && (r - b) >= 16) {
+            return true
+        }
+        return false
     }
 
-    private fun isBrightRedDividerPx(p: Int): Boolean {
+    private fun isTableDividerPx(p: Int): Boolean {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        return r >= 150 && (r - g) >= 48 && (r - b) >= 48
+        if (r >= 135 && (r - g) >= 24 && (r - b) >= 16 && g <= 212) return true
+        if (r >= 170 && g <= 205 && (r - g) >= 12 && (r - b) >= 7) return true
+        return false
     }
 
-    private fun detectTableTiles(pixels: IntArray, w: Int, h: Int): List<TableTile> {
+    private fun detectTableTiles(pixels: IntArray, w: Int, h: Int, handTopY: Int?): List<TableTile> {
         val isLandscape = w > h
         val ref = min(w, h)
-        val fx0 = (w * (if (isLandscape) 0.20f else 0.12f)).toInt().coerceIn(0, w - 1)
-        val fx1 = (w * (if (isLandscape) 0.80f else 0.88f)).toInt().coerceIn(fx0, w - 1)
+        val fx0 = (w * (if (isLandscape) 0.18f else 0.17f)).toInt().coerceIn(0, w - 1)
+        val fx1 = (w * (if (isLandscape) 0.82f else 0.83f)).toInt().coerceIn(fx0, w - 1)
         val fy0 = (h * (if (isLandscape) 0.13f else 0.185f)).toInt().coerceIn(0, h - 1)
-        val fy1 = (h * (if (isLandscape) 0.74f else 0.70f)).toInt().coerceIn(fy0, h - 1)
+        val defaultFy1 = (h * (if (isLandscape) 0.74f else 0.76f)).toInt()
+        val handCap = if (handTopY != null) (handTopY - 8).coerceAtLeast(fy0 + 20) else defaultFy1
+        val fy1 = min(defaultFy1, handCap).coerceIn(fy0, h - 1)
 
-        val expectedHalf = max(14, (ref * (if (isLandscape) 0.046f else 0.040f)).toInt())
-        val minLineLen = max(11, (expectedHalf * 0.58f).toInt())
-        val maxLineLen = (expectedHalf * 1.50f).toInt()
-        val found = ArrayList<TableTile>()
-
-        fun overlapsExisting(cx: Int, cy: Int): Boolean {
-            for (t in found) {
-                if (abs(t.rect.centerX() - cx) < expectedHalf && abs(t.rect.centerY() - cy) < expectedHalf) {
-                    return true
-                }
-            }
-            return false
-        }
+        val expectedHalf = max(14, (ref * (if (isLandscape) 0.046f else 0.042f)).toInt())
+        val minLineLen = max(12, (expectedHalf * 0.50f).toInt())
+        val maxLineLen = (expectedHalf * 1.55f).toInt()
+        val maxWalk = (expectedHalf * 1.40f).toInt()
+        val s1 = max(5, expectedHalf / 4)
+        val s2 = max(10, expectedHalf / 2)
+        val candidates = ArrayList<Pair<Int, TableTile>>()
 
         // 1. Horizontal divider lines -> Vertical tiles
         for (y in fy0..fy1) {
             val rowOff = y * w
             var x = fx0
             while (x <= fx1) {
-                if (isBrightRedDividerPx(pixels[rowOff + x])) {
+                if (isTableDividerPx(pixels[rowOff + x])) {
                     val sx = x
-                    while (x <= fx1 && isBrightRedDividerPx(pixels[rowOff + x])) x++
+                    while (x <= fx1 && isTableDividerPx(pixels[rowOff + x])) x++
                     val len = x - sx
                     if (len in minLineLen..maxLineLen) {
                         val cx = (sx + x - 1) / 2
-                        if (!overlapsExisting(cx, y)) {
-                            val aboveOk = y - expectedHalf / 2 >= 0 && isWhiteTablePx(pixels[(y - max(4, expectedHalf / 4)) * w + cx])
-                            val belowOk = y + expectedHalf / 2 < h && isWhiteTablePx(pixels[(y + max(4, expectedHalf / 4)) * w + cx])
+                        val thickBlock =
+                            y - 4 >= 0 && isTableDividerPx(pixels[(y - 4) * w + cx]) &&
+                                y + 4 < h && isTableDividerPx(pixels[(y + 4) * w + cx])
+                        if (!thickBlock) {
+                            val aboveOk = y - s2 >= 0 &&
+                                isTableCardFacePx(pixels[(y - s1) * w + cx]) &&
+                                isTableCardFacePx(pixels[(y - s2) * w + cx])
+                            val belowOk = y + s2 < h &&
+                                isTableCardFacePx(pixels[(y + s1) * w + cx]) &&
+                                isTableCardFacePx(pixels[(y + s2) * w + cx])
                             if (aboveOk && belowOk) {
-                                val halfW = (len * 0.56f).toInt().coerceAtLeast(10)
-                                val halfH = (len * 0.96f).toInt().coerceAtLeast(16)
-                                val rx0 = (cx - halfW).coerceIn(0, w - 1)
-                                val rx1 = (cx + halfW).coerceIn(rx0, w - 1)
-                                val ry0 = (y - halfH).coerceIn(0, h - 1)
-                                val ry1 = (y + halfH).coerceIn(ry0, h - 1)
-                                val (p1, bg1) = readHalfPip(pixels, w, h, rx0, rx1, ry0, y - 2)
-                                val (p2, bg2) = readHalfPip(pixels, w, h, rx0, rx1, y + 2, ry1)
-                                if (bg1 >= 165 && bg2 >= 165) {
-                                    found.add(
-                                        TableTile(
-                                            a = p1,
-                                            b = p2,
-                                            code = canonicalCode(p1, p2),
-                                            rect = Rect(rx0, ry0, rx1, ry1),
-                                            horizontal = false,
-                                            tip1X = cx,
-                                            tip1Y = ry0 + halfH / 2,
-                                            pip1 = p1,
-                                            tip2X = cx,
-                                            tip2Y = ry1 - halfH / 2,
-                                            pip2 = p2
+                                val wSpan = (expectedHalf * 0.85f).toInt()
+                                var w0 = cx - 1
+                                while (w0 > max(0, cx - wSpan) && isTableCardFacePx(pixels[(y - s1) * w + w0])) w0--
+                                var w1 = cx + 1
+                                while (w1 < min(w - 1, cx + wSpan) && isTableCardFacePx(pixels[(y - s1) * w + w1])) w1++
+                                var w0b = cx - 1
+                                while (w0b > max(0, cx - wSpan) && isTableCardFacePx(pixels[(y + s1) * w + w0b])) w0b--
+                                var w1b = cx + 1
+                                while (w1b < min(w - 1, cx + wSpan) && isTableCardFacePx(pixels[(y + s1) * w + w1b])) w1b++
+
+                                val rx0 = min(w0, w0b).coerceIn(0, w - 1)
+                                val rx1 = max(w1, w1b).coerceIn(rx0, w - 1)
+                                val rcx = (rx0 + rx1) / 2
+
+                                var ry0 = y - 1
+                                while (ry0 > max(0, y - maxWalk) && isTableCardFacePx(pixels[ry0 * w + rcx])) ry0--
+                                var ry1 = y + 1
+                                while (ry1 < min(h - 1, y + maxWalk) && isTableCardFacePx(pixels[ry1 * w + rcx])) ry1++
+
+                                val topH = y - ry0
+                                val botH = ry1 - y
+                                val cardW = rx1 - rx0
+                                if (topH >= (expectedHalf * 0.50f).toInt() &&
+                                    botH >= (expectedHalf * 0.50f).toInt() &&
+                                    cardW >= (expectedHalf * 0.62f).toInt() &&
+                                    (topH + botH) >= (cardW * 1.32f).toInt()
+                                ) {
+                                    val (p1, bg1) = readHalfPip(pixels, w, h, rx0, rx1, ry0, y - 2)
+                                    val (p2, bg2) = readHalfPip(pixels, w, h, rx0, rx1, y + 2, ry1)
+                                    if (bg1 >= 165 && bg2 >= 165) {
+                                        val dp = pixels[rowOff + cx]
+                                        val dr = (dp shr 16) and 0xFF
+                                        val dg = (dp shr 8) and 0xFF
+                                        val strength = (dr - dg) * 3 + len - abs(topH - botH) * 4
+                                        candidates.add(
+                                            strength to TableTile(
+                                                a = p1,
+                                                b = p2,
+                                                code = canonicalCode(p1, p2),
+                                                rect = Rect(rx0, ry0, rx1, ry1),
+                                                horizontal = false,
+                                                tip1X = rcx,
+                                                tip1Y = ry0 + topH / 2,
+                                                pip1 = p1,
+                                                tip2X = rcx,
+                                                tip2Y = ry1 - botH / 2,
+                                                pip2 = p2
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -1091,40 +1201,77 @@ object LocalGapleReader {
         for (x in fx0..fx1) {
             var y = fy0
             while (y <= fy1) {
-                if (isBrightRedDividerPx(pixels[y * w + x])) {
+                if (isTableDividerPx(pixels[y * w + x])) {
                     val sy = y
-                    while (y <= fy1 && isBrightRedDividerPx(pixels[y * w + x])) y++
+                    while (y <= fy1 && isTableDividerPx(pixels[y * w + x])) y++
                     val len = y - sy
                     if (len in minLineLen..maxLineLen) {
                         val cy = (sy + y - 1) / 2
-                        if (!overlapsExisting(x, cy)) {
-                            val leftOk = x - expectedHalf / 2 >= 0 && isWhiteTablePx(pixels[cy * w + (x - max(4, expectedHalf / 4))])
-                            val rightOk = x + expectedHalf / 2 < w && isWhiteTablePx(pixels[cy * w + (x + max(4, expectedHalf / 4))])
+                        val thickBlock =
+                            x - 4 >= 0 && isTableDividerPx(pixels[cy * w + (x - 4)]) &&
+                                x + 4 < w && isTableDividerPx(pixels[cy * w + (x + 4)])
+                        if (!thickBlock) {
+                            val leftOk = x - s2 >= 0 &&
+                                isTableCardFacePx(pixels[cy * w + (x - s1)]) &&
+                                isTableCardFacePx(pixels[cy * w + (x - s2)])
+                            val rightOk = x + s2 < w &&
+                                isTableCardFacePx(pixels[cy * w + (x + s1)]) &&
+                                isTableCardFacePx(pixels[cy * w + (x + s2)])
                             if (leftOk && rightOk) {
-                                val halfH = (len * 0.56f).toInt().coerceAtLeast(10)
-                                val halfW = (len * 0.96f).toInt().coerceAtLeast(16)
-                                val rx0 = (x - halfW).coerceIn(0, w - 1)
-                                val rx1 = (x + halfW).coerceIn(rx0, w - 1)
-                                val ry0 = (cy - halfH).coerceIn(0, h - 1)
-                                val ry1 = (cy + halfH).coerceIn(ry0, h - 1)
-                                val (p1, bg1) = readHalfPip(pixels, w, h, rx0, x - 2, ry0, ry1)
-                                val (p2, bg2) = readHalfPip(pixels, w, h, x + 2, rx1, ry0, ry1)
-                                if (bg1 >= 165 && bg2 >= 165) {
-                                    found.add(
-                                        TableTile(
-                                            a = p1,
-                                            b = p2,
-                                            code = canonicalCode(p1, p2),
-                                            rect = Rect(rx0, ry0, rx1, ry1),
-                                            horizontal = true,
-                                            tip1X = rx0 + halfW / 2,
-                                            tip1Y = cy,
-                                            pip1 = p1,
-                                            tip2X = rx1 - halfW / 2,
-                                            tip2Y = cy,
-                                            pip2 = p2
+                                val endOffset = (expectedHalf * 0.55f).toInt()
+                                val sxL = (x - endOffset).coerceAtLeast(0)
+                                val sxR = (x + endOffset).coerceAtMost(w - 1)
+                                val hSpan = (expectedHalf * 0.80f).toInt()
+
+                                var h0 = cy - 1
+                                while (h0 > max(0, cy - hSpan) && isTableCardFacePx(pixels[h0 * w + sxL])) h0--
+                                var h1 = cy + 1
+                                while (h1 < min(h - 1, cy + hSpan) && isTableCardFacePx(pixels[h1 * w + sxL])) h1++
+                                var h0b = cy - 1
+                                while (h0b > max(0, cy - hSpan) && isTableCardFacePx(pixels[h0b * w + sxR])) h0b--
+                                var h1b = cy + 1
+                                while (h1b < min(h - 1, cy + hSpan) && isTableCardFacePx(pixels[h1b * w + sxR])) h1b++
+
+                                val ry0 = min(h0, h0b).coerceIn(0, h - 1)
+                                val ry1 = max(h1, h1b).coerceIn(ry0, h - 1)
+                                val rcy = (ry0 + ry1) / 2
+
+                                var rx0 = x - 1
+                                while (rx0 > max(0, x - maxWalk) && isTableCardFacePx(pixels[rcy * w + rx0])) rx0--
+                                var rx1 = x + 1
+                                while (rx1 < min(w - 1, x + maxWalk) && isTableCardFacePx(pixels[rcy * w + rx1])) rx1++
+
+                                val leftW = x - rx0
+                                val rightW = rx1 - x
+                                val cardH = ry1 - ry0
+                                if (leftW >= (expectedHalf * 0.50f).toInt() &&
+                                    rightW >= (expectedHalf * 0.50f).toInt() &&
+                                    cardH >= (expectedHalf * 0.62f).toInt() &&
+                                    (leftW + rightW) >= (cardH * 1.32f).toInt()
+                                ) {
+                                    val (p1, bg1) = readHalfPip(pixels, w, h, rx0, x - 2, ry0, ry1)
+                                    val (p2, bg2) = readHalfPip(pixels, w, h, x + 2, rx1, ry0, ry1)
+                                    if (bg1 >= 165 && bg2 >= 165) {
+                                        val dp = pixels[cy * w + x]
+                                        val dr = (dp shr 16) and 0xFF
+                                        val dg = (dp shr 8) and 0xFF
+                                        val strength = (dr - dg) * 3 + len - abs(leftW - rightW) * 4
+                                        candidates.add(
+                                            strength to TableTile(
+                                                a = p1,
+                                                b = p2,
+                                                code = canonicalCode(p1, p2),
+                                                rect = Rect(rx0, ry0, rx1, ry1),
+                                                horizontal = true,
+                                                tip1X = rx0 + leftW / 2,
+                                                tip1Y = rcy,
+                                                pip1 = p1,
+                                                tip2X = rx1 - rightW / 2,
+                                                tip2Y = rcy,
+                                                pip2 = p2
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -1135,9 +1282,21 @@ object LocalGapleReader {
             }
         }
 
+        // Non-maximum suppression: strongest divider wins within expectedHalf * 0.85
+        candidates.sortByDescending { it.first }
+        val minSep = (expectedHalf * 0.85f).toInt()
+        val picked = ArrayList<TableTile>(candidates.size)
+        for ((_, tile) in candidates) {
+            val overlaps = picked.any { ex ->
+                abs(ex.rect.centerX() - tile.rect.centerX()) < minSep &&
+                    abs(ex.rect.centerY() - tile.rect.centerY()) < minSep
+            }
+            if (!overlaps) picked.add(tile)
+        }
+
         // Deduplicate by tile code
         val unique = LinkedHashMap<String, TableTile>()
-        for (t in found) {
+        for (t in picked) {
             if (!unique.containsKey(t.code)) unique[t.code] = t
         }
         return unique.values.toList()
@@ -1405,7 +1564,8 @@ object LocalGapleReader {
         val dimmedCnt = hand.count { !it.playable }
         val isMyTurn = hand.isNotEmpty() && (hasTimer || (playableCnt >= 1 && dimmedCnt >= 1))
 
-        val tableTiles = detectTableTiles(pixels, w, h)
+        val handTopY = hand.minOfOrNull { it.rect.top }
+        val tableTiles = detectTableTiles(pixels, w, h, handTopY)
         val ends = inferOpenEnds(tableTiles, hand, isMyTurn, min(w, h))
 
         return GapleFrameState(
@@ -1720,8 +1880,11 @@ class GapleScreenService : Service() {
             val playableCodes = state.hand.filter { it.playable }.map { it.code }
             val tableCodes = state.tableTiles.map { it.code }
             val sig = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}|${state.isMyTurn}"
+            val turnKey = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}"
+            val willAutoTapNow = state.isMyTurn && autoTapEnabled && state.hand.isNotEmpty() &&
+                (turnKey != lastActedTurnKey || now - lastActedAt >= 2400L)
 
-            if (sig != lastSyncedSig || now - lastSyncAt >= 1200L) {
+            if (!willAutoTapNow && (sig != lastSyncedSig || now - lastSyncAt >= 1200L)) {
                 lastSyncedSig = sig
                 lastSyncAt = now
                 syncExecutor.execute {
@@ -1730,11 +1893,10 @@ class GapleScreenService : Service() {
             }
             updateCoinUi()
 
-            if (state.isMyTurn && autoTapEnabled && state.hand.isNotEmpty()) {
-                val turnKey = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}"
-                if (turnKey != lastActedTurnKey || now - lastActedAt >= 2400L) {
-                    handleAutoTapTurn(turnKey)
-                }
+            if (willAutoTapNow) {
+                lastSyncedSig = sig
+                lastSyncAt = now
+                handleAutoTapTurn(turnKey)
             }
         } catch (_: Exception) {
         } finally {
@@ -1761,16 +1923,29 @@ class GapleScreenService : Service() {
         latestFrameState = freshState
         if (!freshState.isMyTurn || freshState.hand.isEmpty()) return
 
+        // Synchronous turn-start server decision fetch so auto-tap NEVER plays on stale cache!
+        val freshHand = freshState.hand.map { it.code }
+        val freshPlayable = freshState.hand.filter { it.playable }.map { it.code }
+        val freshTable = freshState.tableTiles.map { it.code }
+        postStateAndRefreshDecision(freshState, freshHand, freshPlayable, freshTable)
+        updateCoinUi()
+
         val chosen = chooseBestMove(freshState) ?: return
         val card = chosen.first
         val targetEnd = chosen.second
+        val isFromServer = chosen.third
+        val sourceTag = if (isFromServer) {
+            "SRV-${latestDecisionJson?.optString("activeMode", "1HP") ?: "1HP"}"
+        } else {
+            "LOKAL"
+        }
 
         lastActedTurnKey = initialTurnKey
         lastActedAt = System.currentTimeMillis()
 
         if (!GapleAutoTapService.isReady()) {
             lastTapDebug = "Aksesibilitas belum aktif"
-            updateStatus("GILIRANMU: Main [${card.a}|${card.b}] → ujung $targetEnd (Aktifkan Aksesibilitas untuk auto-tap!)")
+            updateStatus("GILIRANMU: Main [${card.a}|${card.b}] → ujung $targetEnd ($sourceTag)")
             return
         }
 
@@ -1819,11 +1994,11 @@ class GapleScreenService : Service() {
             } else null
             if (afterDragState != null && afterDragState.isMyTurn && afterDragState.hand.size >= freshState.hand.size) {
                 val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
-                lastTapDebug = "[${card.a}|${card.b}] Drag=$dragOk + Tap2=$tap2Ok slots=${blueSlots.size}"
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Drag=$dragOk + Tap2=$tap2Ok"
             } else {
-                lastTapDebug = "[${card.a}|${card.b}] Geser->$targetEnd ($dragOk)"
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser->$targetEnd ($dragOk)"
             }
-            updateStatus("Geser [${card.a}|${card.b}] → slot biru ($targetEnd)!")
+            updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] → slot biru ($targetEnd)!")
             lastActedAt = System.currentTimeMillis()
             return
         }
@@ -1834,8 +2009,8 @@ class GapleScreenService : Service() {
             try { LocalGapleReader.analyze(postBmp) } finally { postBmp.recycle() }
         } else null
         if (postState != null && (!postState.isMyTurn || postState.hand.size < freshState.hand.size)) {
-            lastTapDebug = "[${card.a}|${card.b}] T1=OK (langsung jalan)"
-            updateStatus("Kartu [${card.a}|${card.b}] terkirim!")
+            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] T1=OK"
+            updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] terkirim!")
             return
         }
 
@@ -1857,14 +2032,14 @@ class GapleScreenService : Service() {
             try { LocalGapleReader.analyze(afterCenterBmp) } finally { afterCenterBmp.recycle() }
         } else null
         if (afterCenterState == null || !afterCenterState.isMyTurn || afterCenterState.hand.size < freshState.hand.size) {
-            lastTapDebug = "[${card.a}|${card.b}] T1=OK + TapMeja=OK"
-            updateStatus("Kartu [${card.a}|${card.b}] dikirim ke meja!")
+            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Meja=OK"
+            updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] dikirim ke meja!")
             return
         }
 
         val dragOk = GapleAutoTapService.drag(cTx, cTy, targetPt.first, targetPt.second, dragDurationMs)
-        lastTapDebug = "[${card.a}|${card.b}] T1=OK slots=0 drag=$dragOk"
-        updateStatus("Geser [${card.a}|${card.b}] ke meja...")
+        lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] slots=0 drag=$dragOk"
+        updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] ke meja...")
         lastActedAt = System.currentTimeMillis()
     }
 
@@ -1891,7 +2066,7 @@ class GapleScreenService : Service() {
         }
     }
 
-    private fun chooseBestMove(state: GapleFrameState): Pair<HandTile, String>? {
+    private fun chooseBestMove(state: GapleFrameState): Triple<HandTile, String, Boolean>? {
         val candidates = state.hand.filter { it.playable }.ifEmpty { state.hand }
         if (candidates.isEmpty()) return null
 
@@ -1901,7 +2076,7 @@ class GapleScreenService : Service() {
             val recEnd = dec.optString("targetEnd", "auto")
             val match = candidates.firstOrNull { it.code == recTile }
             if (match != null) {
-                return match to recEnd
+                return Triple(match, recEnd, true)
             }
         }
 
@@ -1914,7 +2089,7 @@ class GapleScreenService : Service() {
             } * 180
             isDbl + pipSum + follow
         } ?: candidates[0]
-        return best to "auto"
+        return Triple(best, "auto", false)
     }
 
     private fun postStateAndRefreshDecision(
@@ -1922,7 +2097,7 @@ class GapleScreenService : Service() {
         handCodes: List<String>,
         playableCodes: List<String>,
         tableCodes: List<String>
-    ) {
+    ): Boolean {
         try {
             val payload = JSONObject().apply {
                 put("type", "slot:update")
@@ -1943,21 +2118,23 @@ class GapleScreenService : Service() {
                 val cookie = CookieManager.getInstance().getCookie(baseUrl)
                 if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
                 instanceFollowRedirects = false
-                connectTimeout = 900
-                readTimeout = 900
+                connectTimeout = 2500
+                readTimeout = 2500
                 doOutput = true
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
                 it.write(payload.toString())
             }
             val code = conn.responseCode
+            var gotDecision = false
             if (code in 200..299) {
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = JSONObject(txt)
                 val decObj = obj.optJSONObject("decisions")?.optJSONObject(slot)
                 if (decObj != null) {
                     latestDecisionJson = decObj
-                    lastSyncDebug = "OK (${decObj.optString("activeMode", "1HP")})"
+                    lastSyncDebug = "OK (${decObj.optString("activeMode", "1HP")} · meja=${decObj.optInt("tableTileCount", 0)})"
+                    gotDecision = true
                 } else {
                     lastSyncDebug = "OK 200 (tanpa data)"
                 }
@@ -1967,8 +2144,10 @@ class GapleScreenService : Service() {
                 lastSyncDebug = "HTTP $code"
             }
             conn.disconnect()
+            return gotDecision
         } catch (e: Exception) {
             lastSyncDebug = "Gagal: ${e.javaClass.simpleName}"
+            return false
         }
     }
 
