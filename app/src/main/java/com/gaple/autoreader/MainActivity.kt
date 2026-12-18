@@ -96,6 +96,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
+    private var clearOppAfterFlag = false
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -123,9 +124,9 @@ class MainActivity : AppCompatActivity() {
             val room = currentRoomCode()
             val serverUrl = currentServerUrl()
             val slot = selectedRole()
-            val prevOppAfter = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE).getString("oppAfter", "auto") ?: "auto"
             val oppAfter = selectedOppAfter()
-            val clearOppAfter = prevOppAfter != "auto" && oppAfter == "auto"
+            val clearOppAfter = clearOppAfterFlag
+            clearOppAfterFlag = false
             val autoTap = cbAutoTap.isChecked
 
             savePrefs(room, slot, oppAfter, serverUrl, autoTap)
@@ -395,9 +396,12 @@ class MainActivity : AppCompatActivity() {
         btnStart.setOnClickListener {
             val room = currentRoomCode()
             val role = selectedRole()
+            val prevOppAfter = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE).getString("oppAfter", "auto") ?: "auto"
+            val oppAfter = selectedOppAfter()
+            clearOppAfterFlag = prevOppAfter != "auto" && oppAfter == "auto"
             val serverUrl = currentServerUrl()
             val autoTap = cbAutoTap.isChecked
-            savePrefs(room, role, serverUrl, autoTap)
+            savePrefs(room, role, oppAfter, serverUrl, autoTap)
 
             if (autoTap && !GapleAutoTapService.isReady()) {
                 Toast.makeText(
