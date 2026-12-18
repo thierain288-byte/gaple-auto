@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v2.1"
+            text = "Gaple Auto 2–3 HP · v2.2"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -550,7 +550,10 @@ class GapleAutoTapService : AccessibilityService() {
         }
 
         fun drag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 260L): Boolean {
-            val svc = instance ?: return false
+            val svc = instance ?: run {
+                lastError = "Layanan Aksesibilitas belum tersambung"
+                return false
+            }
             return svc.performDrag(x1, y1, x2, y2, durationMs)
         }
     }
@@ -591,94 +594,13 @@ class GapleAutoTapService : AccessibilityService() {
         val sy1 = y1.coerceAtLeast(4f)
         val sx2 = x2.coerceAtLeast(4f)
         val sy2 = y2.coerceAtLeast(4f)
-        val holdMs = 75L
         val glideMs = durationMs.coerceIn(140L, 900L)
-
-        val holdPath = Path().apply {
+        val path = Path().apply {
             moveTo(sx1, sy1)
-            lineTo(sx1, (sy1 - 2f).coerceAtLeast(4f))
-        }
-        val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, holdMs, true)
-        val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
-
-        val latch = CountDownLatch(1)
-        var ok = false
-        val dispatchBlock = Runnable {
-            try {
-                val started = dispatchGesture(holdGesture, object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        try {
-                            val dx = sx2 - sx1
-                            val dy = sy2 - sy1
-                            val glidePath = Path().apply {
-                                moveTo(sx1, (sy1 - 2f).coerceAtLeast(4f))
-                                lineTo(sx1 + dx * 0.25f, sy1 + dy * 0.25f)
-                                lineTo(sx1 + dx * 0.70f, sy1 + dy * 0.70f)
-                                lineTo(sx1 + dx * 0.94f, sy1 + dy * 0.94f)
-                                lineTo(sx2, sy2)
-                            }
-                            val glideStroke = holdStroke.continueStroke(glidePath, 0L, glideMs, false)
-                            val glideGesture = GestureDescription.Builder().addStroke(glideStroke).build()
-                            val glideStarted = dispatchGesture(glideGesture, object : GestureResultCallback() {
-                                override fun onCompleted(gd2: GestureDescription?) {
-                                    ok = true
-                                    lastError = ""
-                                    latch.countDown()
-                                }
-
-                                override fun onCancelled(gd2: GestureDescription?) {
-                                    ok = false
-                                    lastError = "dragCancelled"
-                                    latch.countDown()
-                                }
-                            }, mainHandler)
-                            if (!glideStarted) {
-                                lastError = "glideDispatch=false"
-                                latch.countDown()
-                            }
-                        } catch (e: Exception) {
-                            lastError = e.message ?: "glideEx"
-                            latch.countDown()
-                        }
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        ok = false
-                        lastError = "holdCancelled"
-                        latch.countDown()
-                    }
-                }, mainHandler)
-                if (!started) {
-                    lastError = "holdDispatch=false"
-                    latch.countDown()
-                }
-            } catch (e: Exception) {
-                lastError = e.message ?: "holdEx"
-                latch.countDown()
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            dispatchBlock.run()
-        } else {
-            mainHandler.post(dispatchBlock)
-        }
-        try {
-            if (!latch.await((holdMs + glideMs + 1200L).coerceAtLeast(1600L), TimeUnit.MILLISECONDS)) {
-                lastError = "dragTimeout"
-            }
-        } catch (_: InterruptedException) {
-        }
-        if (ok) return true
-
-        // Fallback single-stroke drag if continueStroke is blocked by ROM
-        val fallbackPath = Path().apply {
-            moveTo(sx1, sy1)
-            lineTo(sx1 + (sx2 - sx1) * 0.14f, sy1 + (sy2 - sy1) * 0.14f)
-            lineTo(sx1 + (sx2 - sx1) * 0.72f, sy1 + (sy2 - sy1) * 0.72f)
             lineTo(sx2, sy2)
         }
-        val fallbackStroke = GestureDescription.StrokeDescription(fallbackPath, 0L, glideMs)
-        return dispatchPathGesture(fallbackStroke, (glideMs + 1000L).coerceAtLeast(1400L))
+        val stroke = GestureDescription.StrokeDescription(path, 0L, glideMs)
+        return dispatchPathGesture(stroke, (glideMs + 1000L).coerceAtLeast(1400L))
     }
 
     private fun dispatchPathGesture(stroke: GestureDescription.StrokeDescription, waitMs: Long): Boolean {
@@ -2094,8 +2016,15 @@ class GapleScreenService : Service() {
         val bmp = captureFrameBitmap() ?: return
         val bmpW = bmp.width
         val bmpH = bmp.height
-        val freshState = try {
-            LocalGapleReader.analyze(bmp)
+        val (freshState, existingSlots) = try {
+            val st = LocalGapleReader.analyze(bmp)
+            val hTop = st.hand.minOfOrNull { it.rect.top }
+            val slots = if (st.isMyTurn && st.hand.isNotEmpty() && dragModeEnabled) {
+                LocalGapleReader.detectBlueSlots(bmp, hTop)
+            } else {
+                emptyList()
+            }
+            st to slots
         } finally {
             bmp.recycle()
         }
@@ -2159,9 +2088,7 @@ class GapleScreenService : Service() {
         }
 
         if (dragModeEnabled) {
-            // MODE GESER (Direct press-hold-glide without pre-tapping card!)
-            // If blue slots are already visible on screen, snap straight onto the chosen blue slot.
-            val existingSlots = LocalGapleReader.detectBlueSlots(bmp, freshHandTopY)
+            // MODE GESER: Single-stroke direct drag from card to blue slot / predicted open-end target
             val directTarget = if (existingSlots.isNotEmpty()) {
                 val ps = pickBlueSlot(existingSlots, freshState, resolvedTargetEnd)
                 toTapPoint(ps.centerX(), ps.centerY(), bmpW, bmpH)
@@ -2177,9 +2104,23 @@ class GapleScreenService : Service() {
             if (!isRunning.get()) return
 
             val afterBmp = captureFrameBitmap()
-            val afterState = if (afterBmp != null) {
-                try { LocalGapleReader.analyze(afterBmp) } finally { afterBmp.recycle() }
-            } else null
+            var afterW = bmpW
+            var afterH = bmpH
+            var afterState: GapleFrameState? = null
+            var blueAfter: List<Rect> = emptyList()
+            if (afterBmp != null) {
+                afterW = afterBmp.width
+                afterH = afterBmp.height
+                try {
+                    val st = LocalGapleReader.analyze(afterBmp)
+                    afterState = st
+                    if (st.isMyTurn && st.hand.size >= freshState.hand.size) {
+                        blueAfter = LocalGapleReader.detectBlueSlots(afterBmp, freshHandTopY)
+                    }
+                } finally {
+                    afterBmp.recycle()
+                }
+            }
 
             if (afterState == null || !afterState.isMyTurn || afterState.hand.size < freshState.hand.size) {
                 lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] GESER->$resolvedTargetEnd ($dragOk)"
@@ -2188,19 +2129,16 @@ class GapleScreenService : Service() {
                 return
             }
 
-            // Recovery 1: Check if touching the card opened blue slot(s) -> tap chosen blue slot cleanly
-            if (afterBmp != null) {
-                val blueAfter = LocalGapleReader.detectBlueSlots(afterBmp, freshHandTopY)
-                if (blueAfter.isNotEmpty()) {
-                    val ps = pickBlueSlot(blueAfter, freshState, resolvedTargetEnd)
-                    val (sTx, sTy) = toTapPoint(ps.centerX(), ps.centerY(), afterBmp.width, afterBmp.height)
-                    showTapMarker(sTx, sTy, "#CC00E5FF")
-                    val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
-                    lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+SlotTap=$tapSlotOk"
-                    updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
-                    lastActedAt = System.currentTimeMillis()
-                    return
-                }
+            // Recovery 1: If touching the card opened blue slot(s), snap card into chosen blue slot
+            if (blueAfter.isNotEmpty()) {
+                val ps = pickBlueSlot(blueAfter, freshState, resolvedTargetEnd)
+                val (sTx, sTy) = toTapPoint(ps.centerX(), ps.centerY(), afterW, afterH)
+                showTapMarker(sTx, sTy, "#CC00E5FF")
+                val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+SlotTap=$tapSlotOk"
+                updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
+                lastActedAt = System.currentTimeMillis()
+                return
             }
 
             // Recovery 2: Tap card to show blue slots -> tap chosen blue slot
@@ -2234,7 +2172,8 @@ class GapleScreenService : Service() {
                 }
             }
 
-            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser=$dragOk (coba ulang)"
+            val errTag = GapleAutoTapService.lastError.ifBlank { "ok" }
+            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser=$dragOk ($errTag)"
             lastActedAt = System.currentTimeMillis()
             return
         }
