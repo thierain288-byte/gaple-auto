@@ -85,6 +85,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rbP1: RadioButton
     private lateinit var rbP2: RadioButton
     private lateinit var rbP3: RadioButton
+    private lateinit var rgOppAfter: RadioGroup
+    private lateinit var rbOppAuto: RadioButton
+    private lateinit var rbOppP1: RadioButton
+    private lateinit var rbOppP2: RadioButton
+    private lateinit var rbOppP3: RadioButton
     private lateinit var cbAutoTap: CheckBox
     private lateinit var tvAuthBadge: TextView
     private lateinit var tvAccBadge: TextView
@@ -118,9 +123,12 @@ class MainActivity : AppCompatActivity() {
             val room = currentRoomCode()
             val serverUrl = currentServerUrl()
             val slot = selectedRole()
+            val prevOppAfter = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE).getString("oppAfter", "auto") ?: "auto"
+            val oppAfter = selectedOppAfter()
+            val clearOppAfter = prevOppAfter != "auto" && oppAfter == "auto"
             val autoTap = cbAutoTap.isChecked
 
-            savePrefs(room, slot, serverUrl, autoTap)
+            savePrefs(room, slot, oppAfter, serverUrl, autoTap)
 
             val svcIntent = Intent(this, GapleScreenService::class.java).apply {
                 action = GapleScreenService.ACTION_START
@@ -128,12 +136,15 @@ class MainActivity : AppCompatActivity() {
                 putExtra(GapleScreenService.EXTRA_RESULT_DATA, result.data)
                 putExtra(GapleScreenService.EXTRA_ROOM_CODE, room)
                 putExtra(GapleScreenService.EXTRA_SLOT, slot)
+                putExtra(GapleScreenService.EXTRA_OPP_AFTER, oppAfter)
+                putExtra(GapleScreenService.EXTRA_CLEAR_OPP_AFTER, clearOppAfter)
                 putExtra(GapleScreenService.EXTRA_SERVER_URL, serverUrl)
                 putExtra(GapleScreenService.EXTRA_AUTO_TAP, autoTap)
             }
             ContextCompat.startForegroundService(this, svcIntent)
             val tapLabel = if (autoTap) "Auto-Tap ON" else "Pantau Saja"
-            tvStatus.text = "Aktif Gaple (${slot.uppercase()} · Kamar $room · $tapLabel). Buka aplikasi Gaple sekarang!"
+            val oppLabel = if (oppAfter == "auto") "Musuh: Auto" else "Musuh: stlh ${oppAfter.uppercase()}"
+            tvStatus.text = "Aktif Gaple (${slot.uppercase()} · Kamar $room · $oppLabel · $tapLabel). Buka aplikasi Gaple sekarang!"
         } else {
             Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
         }
@@ -155,10 +166,18 @@ class MainActivity : AppCompatActivity() {
         else -> "p1"
     }
 
-    private fun savePrefs(room: String, role: String, serverUrl: String, autoTap: Boolean) {
+    private fun selectedOppAfter(): String = when (rgOppAfter.checkedRadioButtonId) {
+        rbOppP1.id -> "p1"
+        rbOppP2.id -> "p2"
+        rbOppP3.id -> "p3"
+        else -> "auto"
+    }
+
+    private fun savePrefs(room: String, role: String, oppAfter: String, serverUrl: String, autoTap: Boolean) {
         getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE).edit()
             .putString("room", room)
             .putString("slot", role)
+            .putString("oppAfter", oppAfter)
             .putString("serverUrl", serverUrl)
             .putBoolean("autoTap", autoTap)
             .apply()
@@ -194,7 +213,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "Gaple Auto 2–3 HP · v2.2"
+            text = "Gaple Auto 2–3 HP · v2.4"
             setTextColor(Color.WHITE)
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
@@ -230,6 +249,20 @@ class MainActivity : AppCompatActivity() {
             addView(rbP3, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f))
         }
         root.addView(rgRole)
+
+        root.addView(label("Posisi Musuh duduk setelah siapa? (cukup atur di 1 HP):"))
+        rbOppAuto = RadioButton(this).apply { id = View.generateViewId(); text = "Auto"; setTextColor(Color.parseColor("#CBD5E1")); textSize = 13f }
+        rbOppP1 = RadioButton(this).apply { id = View.generateViewId(); text = "Stlh P1"; setTextColor(Color.parseColor("#FCA5A5")); textSize = 13f }
+        rbOppP2 = RadioButton(this).apply { id = View.generateViewId(); text = "Stlh P2"; setTextColor(Color.parseColor("#FCA5A5")); textSize = 13f }
+        rbOppP3 = RadioButton(this).apply { id = View.generateViewId(); text = "Stlh P3"; setTextColor(Color.parseColor("#FCA5A5")); textSize = 13f }
+        rgOppAfter = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rbOppAuto, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbOppP1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbOppP2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbOppP3, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(rgOppAfter)
 
         cbAutoTap = CheckBox(this).apply {
             text = "Aktifkan Auto-Tap Otomatis (Main sendiri saat giliran)"
@@ -340,6 +373,12 @@ class MainActivity : AppCompatActivity() {
             "p2" -> rgRole.check(rbP2.id)
             "p3" -> rgRole.check(rbP3.id)
             else -> rgRole.check(rbP1.id)
+        }
+        when (prefs.getString("oppAfter", "auto")) {
+            "p1" -> rgOppAfter.check(rbOppP1.id)
+            "p2" -> rgOppAfter.check(rbOppP2.id)
+            "p3" -> rgOppAfter.check(rbOppP3.id)
+            else -> rgOppAfter.check(rbOppAuto.id)
         }
         cbAutoTap.isChecked = prefs.getBoolean("autoTap", true)
 
@@ -1694,6 +1733,8 @@ class GapleScreenService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_ROOM_CODE = "room_code"
         const val EXTRA_SLOT = "slot"
+        const val EXTRA_OPP_AFTER = "opp_after"
+        const val EXTRA_CLEAR_OPP_AFTER = "clear_opp_after"
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_AUTO_TAP = "auto_tap"
         const val EXTRA_STATUS_MSG = "status_msg"
@@ -1711,6 +1752,8 @@ class GapleScreenService : Service() {
     private var baseUrl = DEFAULT_BASE_URL
     private var roomCode = "7788"
     private var slot = "p1"
+    @Volatile private var oppAfterConfig = "auto"
+    @Volatile private var clearOppAfterPending = false
     @Volatile private var autoTapEnabled = true
     @Volatile private var dragModeEnabled = true
     @Volatile private var dragDurationMs = 320L
@@ -1729,6 +1772,7 @@ class GapleScreenService : Service() {
     @Volatile private var lastActedAt = 0L
     @Volatile private var latestDecisionJson: JSONObject? = null
     @Volatile private var latestActiveTurnSlot: String = ""
+    @Volatile private var latestManualOppAfterSlot: String = ""
     @Volatile private var latestFrameState: GapleFrameState? = null
     @Volatile private var lastSyncDebug = "Menunggu..."
     @Volatile private var lastTapDebug = "Belum tap"
@@ -1778,6 +1822,8 @@ class GapleScreenService : Service() {
             ACTION_START -> {
                 roomCode = intent.getStringExtra(EXTRA_ROOM_CODE) ?: "7788"
                 slot = intent.getStringExtra(EXTRA_SLOT) ?: "p1"
+                oppAfterConfig = intent.getStringExtra(EXTRA_OPP_AFTER) ?: "auto"
+                clearOppAfterPending = intent.getBooleanExtra(EXTRA_CLEAR_OPP_AFTER, false)
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
                 autoTapEnabled = intent.getBooleanExtra(EXTRA_AUTO_TAP, true)
                 val prefs = getSharedPreferences("gaple_auto_prefs", MODE_PRIVATE)
@@ -2126,6 +2172,11 @@ class GapleScreenService : Service() {
                 lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] GESER->$resolvedTargetEnd ($dragOk)"
                 updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] masuk meja!")
                 lastActedAt = System.currentTimeMillis()
+                if (afterState != null) {
+                    pushStateAsync(afterState)
+                } else {
+                    captureAndSyncAfterMove(120L)
+                }
                 return
             }
 
@@ -2138,6 +2189,7 @@ class GapleScreenService : Service() {
                 lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+SlotTap=$tapSlotOk"
                 updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
                 lastActedAt = System.currentTimeMillis()
+                if (tapSlotOk) captureAndSyncAfterMove(170L)
                 return
             }
 
@@ -2168,6 +2220,7 @@ class GapleScreenService : Service() {
                     lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+T2=$tapSlotOk"
                     updateStatus("[$sourceTag] Masuk [${card.a}|${card.b}] ($resolvedTargetEnd)!")
                     lastActedAt = System.currentTimeMillis()
+                    if (tapSlotOk) captureAndSyncAfterMove(170L)
                     return
                 }
             }
@@ -2216,6 +2269,7 @@ class GapleScreenService : Service() {
             lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Tap2=$tap2Ok ($resolvedTargetEnd)"
             updateStatus("[$sourceTag] Tap [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
             lastActedAt = System.currentTimeMillis()
+            if (tap2Ok) captureAndSyncAfterMove(170L)
             return
         }
 
@@ -2226,6 +2280,7 @@ class GapleScreenService : Service() {
         if (postState != null && (!postState.isMyTurn || postState.hand.size < freshState.hand.size)) {
             lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] T1=OK"
             updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] terkirim!")
+            pushStateAsync(postState)
             return
         }
 
@@ -2238,6 +2293,35 @@ class GapleScreenService : Service() {
         lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] slots=0 fallback=$fallbackTapOk"
         updateStatus("[$sourceTag] Kirim [${card.a}|${card.b}] ke meja...")
         lastActedAt = System.currentTimeMillis()
+        if (fallbackTapOk) captureAndSyncAfterMove(180L)
+    }
+
+    private fun pushStateAsync(st: GapleFrameState) {
+        latestFrameState = st
+        val h = st.hand.map { it.code }
+        val p = st.hand.filter { it.playable }.map { it.code }
+        val t = st.tableTiles.map { it.code }
+        lastSyncedSig = "${h.joinToString(",")}|t=${t.size}|${st.topEndPip},${st.bottomEndPip}|${st.isMyTurn}"
+        lastSyncAt = System.currentTimeMillis()
+        syncExecutor.execute {
+            postStateAndRefreshDecision(st, h, p, t)
+        }
+    }
+
+    private fun captureAndSyncAfterMove(waitMs: Long = 160L) {
+        try {
+            Thread.sleep(waitMs)
+        } catch (_: InterruptedException) {
+            return
+        }
+        if (!isRunning.get()) return
+        val bmp = captureFrameBitmap() ?: return
+        val st = try {
+            LocalGapleReader.analyze(bmp)
+        } finally {
+            bmp.recycle()
+        }
+        pushStateAsync(st)
     }
 
     private fun pickBlueSlot(slots: List<Rect>, state: GapleFrameState, targetEnd: String): Rect {
@@ -2313,6 +2397,11 @@ class GapleScreenService : Service() {
                     if (state.bottomEndPip != null) put("bottomEnd", state.bottomEndPip) else put("bottomEnd", JSONObject.NULL)
                 })
                 put("isMyTurn", state.isMyTurn)
+                if (oppAfterConfig == "p1" || oppAfterConfig == "p2" || oppAfterConfig == "p3") {
+                    put("oppAfter", oppAfterConfig)
+                } else if (clearOppAfterPending) {
+                    put("oppAfter", "auto")
+                }
             }
 
             val conn = (URL("$baseUrl/api/gaple/room/$roomCode/action").openConnection() as HttpURLConnection).apply {
@@ -2331,10 +2420,16 @@ class GapleScreenService : Service() {
             val code = conn.responseCode
             var gotDecision = false
             if (code in 200..299) {
+                if (clearOppAfterPending && oppAfterConfig == "auto") clearOppAfterPending = false
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = JSONObject(txt)
                 latestActiveTurnSlot = if (obj.has("activeTurnSlot") && !obj.isNull("activeTurnSlot")) {
                     obj.optString("activeTurnSlot", "")
+                } else {
+                    ""
+                }
+                latestManualOppAfterSlot = if (obj.has("manualOppAfterSlot") && !obj.isNull("manualOppAfterSlot")) {
+                    obj.optString("manualOppAfterSlot", "")
                 } else {
                     ""
                 }
@@ -2581,9 +2676,18 @@ class GapleScreenService : Service() {
                 val lockPip = if (dec != null && dec.has("keroyokLockPip") && !dec.isNull("keroyokLockPip")) dec.optInt("keroyokLockPip", -1) else -1
                 val keroyokPlan = if (dec != null && dec.has("keroyokPlan") && !dec.isNull("keroyokPlan")) dec.optString("keroyokPlan", "") else ""
 
+                val posMusuhTxt = when {
+                    latestManualOppAfterSlot == "p1" || latestManualOppAfterSlot == "p2" || latestManualOppAfterSlot == "p3" ->
+                        "TERKUNCI setelah ${latestManualOppAfterSlot.uppercase()}"
+                    oppAfterConfig == "p1" || oppAfterConfig == "p2" || oppAfterConfig == "p3" ->
+                        "TERKUNCI setelah ${oppAfterConfig.uppercase()}"
+                    else -> "Otomatis (deteksi meja)"
+                }
+
                 val infoTxt = buildString {
                     appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
                     appendLine("Mode Sentuh: ${if (dragModeEnabled) "MODE GESER (Drag Langsung)" else "MODE TAP 2X (Ketuk Slot)"}")
+                    appendLine("Posisi Musuh: $posMusuhTxt")
                     appendLine("Giliran Meja: $turnTxt")
                     appendLine("Kursi Berikutnya: $nextSeatTxt")
                     appendLine("Sinkron Server: $lastSyncDebug")
