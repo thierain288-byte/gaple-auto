@@ -638,12 +638,85 @@ class GapleAutoTapService : AccessibilityService() {
         val sx2 = x2.coerceAtLeast(4f)
         val sy2 = y2.coerceAtLeast(4f)
         val glideMs = durationMs.coerceIn(140L, 900L)
-        val path = Path().apply {
+        val holdMs = 55L
+        val holdPath = Path().apply {
             moveTo(sx1, sy1)
+            lineTo(sx1, sy1 + 0.5f)
+        }
+        val dragPath = Path().apply {
+            moveTo(sx1, sy1 + 0.5f)
             lineTo(sx2, sy2)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, glideMs)
-        return dispatchPathGesture(stroke, (glideMs + 1000L).coerceAtLeast(1400L))
+        val latch = CountDownLatch(1)
+        var ok = false
+        val totalWaitMs = (holdMs + glideMs + 1100L).coerceAtLeast(1600L)
+        val startBlock = Runnable {
+            try {
+                val holdStroke = GestureDescription.StrokeDescription(holdPath, 0L, holdMs, true)
+                val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
+                val started = dispatchGesture(holdGesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        try {
+                            val moveStroke = holdStroke.continueStroke(dragPath, 0L, glideMs, false)
+                            val moveGesture = GestureDescription.Builder().addStroke(moveStroke).build()
+                            val moveStarted = dispatchGesture(moveGesture, object : GestureResultCallback() {
+                                override fun onCompleted(g2: GestureDescription?) {
+                                    ok = true
+                                    lastError = ""
+                                    latch.countDown()
+                                }
+
+                                override fun onCancelled(g2: GestureDescription?) {
+                                    ok = false
+                                    lastError = "moveCancelled"
+                                    latch.countDown()
+                                }
+                            }, mainHandler)
+                            if (!moveStarted) {
+                                lastError = "moveDispatch=false"
+                                latch.countDown()
+                            }
+                        } catch (e: Exception) {
+                            lastError = e.message ?: "moveException"
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        ok = false
+                        lastError = "holdCancelled"
+                        latch.countDown()
+                    }
+                }, mainHandler)
+                if (!started) {
+                    lastError = "dispatchGesture=false"
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "dispatchException"
+                latch.countDown()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            startBlock.run()
+        } else {
+            mainHandler.post(startBlock)
+        }
+        try {
+            if (!latch.await(totalWaitMs, TimeUnit.MILLISECONDS)) {
+                lastError = "timeout"
+            }
+        } catch (_: InterruptedException) {
+        }
+        if (!ok && (lastError == "holdCancelled" || lastError == "moveCancelled")) {
+            val simplePath = Path().apply {
+                moveTo(sx1, sy1)
+                lineTo(sx2, sy2)
+            }
+            val simpleStroke = GestureDescription.StrokeDescription(simplePath, 0L, glideMs)
+            return dispatchPathGesture(simpleStroke, (glideMs + 1000L).coerceAtLeast(1400L))
+        }
+        return ok
     }
 
     private fun dispatchPathGesture(stroke: GestureDescription.StrokeDescription, waitMs: Long): Boolean {
@@ -1568,13 +1641,45 @@ object LocalGapleReader {
             }
             val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
             if (len >= 6f) {
-                val step = max(t.rect.width(), t.rect.height()).toFloat() * 0.78f
-                val nx = (tx + (dx / len) * step).toInt().coerceIn(minX, maxX)
-                val ny = (ty + (dy / len) * step).toInt().coerceIn(minY, maxY)
-                return nx to ny
+                val ux = dx / len
+                val uy = dy / len
+                val step = max(t.rect.width(), t.rect.height()).toFloat() * 0.80f
+                val dirs = arrayOf(
+                    ux to uy,
+                    -uy to ux,
+                    uy to -ux
+                )
+                var bestPt: Pair<Int, Int>? = null
+                var bestClearance = -1.0
+                for ((idxDir, dir) in dirs.withIndex()) {
+                    val cx = (tx + dir.first * step).toInt().coerceIn(minX, maxX)
+                    val cy = (ty + dir.second * step).toInt().coerceIn(minY, maxY)
+                    // Ensure the candidate moved away from tip instead of slamming onto screen edge
+                    val travel = hypot((cx - tx).toDouble(), (cy - ty).toDouble())
+                    if (travel < step * 0.35 && idxDir > 0) continue
+                    var minClear = Double.MAX_VALUE
+                    for (j in tableTiles.indices) {
+                        if (j == ownerIdx) continue
+                        val r = tableTiles[j].rect
+                        val d = hypot((cx - r.centerX()).toDouble(), (cy - r.centerY()).toDouble())
+                        if (d < minClear) minClear = d
+                    }
+                    // Prefer straight-out direction when clearly open; turn perpendicular only if blocked
+                    val weighted = if (idxDir == 0) {
+                        if (minClear >= step * 0.88) return cx to cy
+                        minClear + 6.0
+                    } else {
+                        minClear
+                    }
+                    if (weighted > bestClearance) {
+                        bestClearance = weighted
+                        bestPt = cx to cy
+                    }
+                }
+                if (bestPt != null) return bestPt
             }
         }
-        val defaultDy = (h * (if (isTopFallback) -0.042f else 0.042f)).toInt()
+        val defaultDy = (h * (if (isTopFallback) -0.045f else 0.045f)).toInt()
         return tx.coerceIn(minX, maxX) to (ty + defaultDy).coerceIn(minY, maxY)
     }
 
@@ -1624,7 +1729,7 @@ object LocalGapleReader {
             val r = (p shr 16) and 0xFF
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
-            return b >= 112 && (b - r) >= 46 && (b - g) >= 10
+            return b >= 102 && (b - r) >= 38 && (b - g) >= 6
         }
 
         val step = 2
@@ -1632,6 +1737,8 @@ object LocalGapleReader {
         val gridH = (y1 - y0) / step + 1
         val visited = BooleanArray(gridW * gridH)
         val rects = ArrayList<Rect>()
+        val maxSlotW = (w * 0.28f).toInt().coerceAtLeast(80)
+        val maxSlotH = (h * 0.24f).toInt().coerceAtLeast(80)
 
         for (gy in 0 until gridH) {
             val py = y0 + gy * step
@@ -1684,7 +1791,9 @@ object LocalGapleReader {
                     }
                 }
 
-                if (cnt >= 12 && (maxX - minX) >= 12 && (maxY - minY) >= 12) {
+                val rw = maxX - minX
+                val rh = maxY - minY
+                if (cnt >= 14 && rw in 14..maxSlotW && rh in 14..maxSlotH) {
                     rects.add(Rect(minX, minY, maxX, maxY))
                 }
             }
@@ -1774,6 +1883,7 @@ class GapleScreenService : Service() {
     @Volatile private var lastSyncAt = 0L
     @Volatile private var lastActedTurnKey = ""
     @Volatile private var lastActedAt = 0L
+    @Volatile private var turnRetryCount = 0
     @Volatile private var latestDecisionJson: JSONObject? = null
     @Volatile private var latestActiveTurnSlot: String = ""
     @Volatile private var latestManualOppAfterSlot: String = ""
@@ -2032,8 +2142,9 @@ class GapleScreenService : Service() {
             val tableCodes = state.tableTiles.map { it.code }
             val sig = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}|${state.isMyTurn}"
             val turnKey = "${handCodes.joinToString(",")}|t=${tableCodes.size}|${state.topEndPip},${state.bottomEndPip}"
+            val retryDelayMs = if (turnRetryCount >= 2) 1050L else 1350L
             val willAutoTapNow = state.isMyTurn && autoTapEnabled && state.hand.isNotEmpty() &&
-                (turnKey != lastActedTurnKey || now - lastActedAt >= 2400L)
+                (turnKey != lastActedTurnKey || now - lastActedAt >= retryDelayMs)
 
             if (!willAutoTapNow && (sig != lastSyncedSig || now - lastSyncAt >= 1200L)) {
                 lastSyncedSig = sig
@@ -2098,6 +2209,12 @@ class GapleScreenService : Service() {
             "LOKAL"
         }
 
+        if (initialTurnKey != lastActedTurnKey) {
+            turnRetryCount = 0
+        } else {
+            turnRetryCount += 1
+        }
+        val attemptNum = turnRetryCount
         lastActedTurnKey = initialTurnKey
         lastActedAt = System.currentTimeMillis()
 
@@ -2112,11 +2229,16 @@ class GapleScreenService : Service() {
         val freshHandTopY = freshState.hand.minOfOrNull { it.rect.top }
         val isLandscape = bmpW > bmpH
 
-        // Resolve exact end ("top" or "bottom") whenever "auto" is returned but card matches a known end
+        // Verify exact end ("top" or "bottom") against FRESH frame pips so a stale server targetEnd
+        // can NEVER send a card to a non-matching end!
+        val fitsTopFresh = freshState.topEndPip != null && (card.a == freshState.topEndPip || card.b == freshState.topEndPip)
+        val fitsBotFresh = freshState.bottomEndPip != null && (card.a == freshState.bottomEndPip || card.b == freshState.bottomEndPip)
         val resolvedTargetEnd = when {
+            fitsTopFresh && !fitsBotFresh -> "top"
+            fitsBotFresh && !fitsTopFresh -> "bottom"
             targetEnd == "top" || targetEnd == "bottom" -> targetEnd
-            freshState.topEndPip != null && (card.a == freshState.topEndPip || card.b == freshState.topEndPip) -> "top"
-            freshState.bottomEndPip != null && (card.a == freshState.bottomEndPip || card.b == freshState.bottomEndPip) -> "bottom"
+            fitsTopFresh -> "top"
+            fitsBotFresh -> "bottom"
             else -> targetEnd
         }
 
@@ -2137,8 +2259,12 @@ class GapleScreenService : Service() {
                 toTapPoint((bmpW * 0.50f).toInt(), (bmpH * 0.46f).toInt(), bmpW, bmpH)
         }
 
-        if (dragModeEnabled) {
-            // MODE GESER: Single-stroke direct drag from card to blue slot / predicted open-end target
+        // On retry attempts (after a drag failed to move the card), alternate cleanly to TAP 2X so it never loops stuck drags
+        val useDragNow = dragModeEnabled && attemptNum % 2 == 0
+        val effectiveDragMs = if (attemptNum >= 2) (dragDurationMs + 160L).coerceAtMost(720L) else dragDurationMs
+
+        if (useDragNow) {
+            // MODE GESER: Direct grab-and-glide drag from card to blue slot / obstacle-free open-end target
             val directTarget = if (existingSlots.isNotEmpty()) {
                 val ps = pickBlueSlot(existingSlots, freshState, resolvedTargetEnd)
                 toTapPoint(ps.centerX(), ps.centerY(), bmpW, bmpH)
@@ -2148,7 +2274,7 @@ class GapleScreenService : Service() {
 
             showTapMarker(directTarget.first, directTarget.second, "#CC00E5FF")
             updateStatus("Mode Geser [${card.a}|${card.b}] → $resolvedTargetEnd ($sourceTag)...")
-            val dragOk = GapleAutoTapService.drag(cTx, cTy, directTarget.first, directTarget.second, dragDurationMs)
+            val dragOk = GapleAutoTapService.drag(cTx, cTy, directTarget.first, directTarget.second, effectiveDragMs)
 
             try { Thread.sleep(210L) } catch (_: InterruptedException) { return }
             if (!isRunning.get()) return
@@ -2173,6 +2299,7 @@ class GapleScreenService : Service() {
             }
 
             if (afterState == null || !afterState.isMyTurn || afterState.hand.size < freshState.hand.size) {
+                turnRetryCount = 0
                 lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] GESER->$resolvedTargetEnd ($dragOk)"
                 updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] masuk meja!")
                 lastActedAt = System.currentTimeMillis()
@@ -2184,7 +2311,7 @@ class GapleScreenService : Service() {
                 return
             }
 
-            // Recovery 1: If touching the card opened blue slot(s), snap card into chosen blue slot
+            // Recovery 1: If dragging lit up blue slot(s), snap card into chosen blue slot & verify it entered
             if (blueAfter.isNotEmpty()) {
                 val ps = pickBlueSlot(blueAfter, freshState, resolvedTargetEnd)
                 val (sTx, sTy) = toTapPoint(ps.centerX(), ps.centerY(), afterW, afterH)
@@ -2192,12 +2319,22 @@ class GapleScreenService : Service() {
                 val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
                 lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+SlotTap=$tapSlotOk"
                 updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
-                lastActedAt = System.currentTimeMillis()
-                if (tapSlotOk) captureAndSyncAfterMove(170L)
-                return
+                if (tapSlotOk) {
+                    try { Thread.sleep(190L) } catch (_: InterruptedException) { return }
+                    val vBmp = captureFrameBitmap()
+                    val vState = if (vBmp != null) {
+                        try { LocalGapleReader.analyze(vBmp) } finally { vBmp.recycle() }
+                    } else null
+                    if (vState == null || !vState.isMyTurn || vState.hand.size < freshState.hand.size) {
+                        turnRetryCount = 0
+                        lastActedAt = System.currentTimeMillis()
+                        if (vState != null) pushStateAsync(vState)
+                        return
+                    }
+                }
             }
 
-            // Recovery 2: Tap card to show blue slots -> tap chosen blue slot
+            // Recovery 2: Tap card to reveal blue slots -> tap chosen blue slot
             val tapRecOk = GapleAutoTapService.tap(cTx, cTy, 115L)
             if (tapRecOk) {
                 var recSlots: List<Rect> = emptyList()
@@ -2223,15 +2360,19 @@ class GapleScreenService : Service() {
                     val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
                     lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+T2=$tapSlotOk"
                     updateStatus("[$sourceTag] Masuk [${card.a}|${card.b}] ($resolvedTargetEnd)!")
-                    lastActedAt = System.currentTimeMillis()
-                    if (tapSlotOk) captureAndSyncAfterMove(170L)
-                    return
+                    if (tapSlotOk) {
+                        turnRetryCount = 0
+                        lastActedAt = System.currentTimeMillis()
+                        captureAndSyncAfterMove(170L)
+                        return
+                    }
                 }
             }
 
-            val errTag = GapleAutoTapService.lastError.ifBlank { "ok" }
+            val errTag = GapleAutoTapService.lastError.ifBlank { "ulang-otomatis" }
             lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser=$dragOk ($errTag)"
-            lastActedAt = System.currentTimeMillis()
+            // Allow swift retry in ~450ms instead of stalling 2.4s!
+            lastActedAt = System.currentTimeMillis() - 900L
             return
         }
 
@@ -2241,6 +2382,7 @@ class GapleScreenService : Service() {
         if (!tap1Ok) {
             lastTapDebug = "Tap1 GAGAL (${GapleAutoTapService.lastError}) @(${cTx.toInt()},${cTy.toInt()})"
             updateStatus("Tap 1 gagal: ${GapleAutoTapService.lastError}")
+            lastActedAt = System.currentTimeMillis() - 900L
             return
         }
 
@@ -2272,8 +2414,13 @@ class GapleScreenService : Service() {
             val tap2Ok = GapleAutoTapService.tap(sTx, sTy, 115L)
             lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Tap2=$tap2Ok ($resolvedTargetEnd)"
             updateStatus("[$sourceTag] Tap [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
-            lastActedAt = System.currentTimeMillis()
-            if (tap2Ok) captureAndSyncAfterMove(170L)
+            if (tap2Ok) {
+                turnRetryCount = 0
+                lastActedAt = System.currentTimeMillis()
+                captureAndSyncAfterMove(170L)
+            } else {
+                lastActedAt = System.currentTimeMillis() - 900L
+            }
             return
         }
 
@@ -2282,6 +2429,7 @@ class GapleScreenService : Service() {
             try { LocalGapleReader.analyze(postBmp) } finally { postBmp.recycle() }
         } else null
         if (postState != null && (!postState.isMyTurn || postState.hand.size < freshState.hand.size)) {
+            turnRetryCount = 0
             lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] T1=OK"
             updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] terkirim!")
             pushStateAsync(postState)
@@ -2292,11 +2440,11 @@ class GapleScreenService : Service() {
         val fallbackTapOk = if (freshState.tableTiles.isEmpty()) {
             GapleAutoTapService.tap(predictedDropPt.first, predictedDropPt.second, 115L)
         } else {
-            GapleAutoTapService.drag(cTx, cTy, predictedDropPt.first, predictedDropPt.second, dragDurationMs)
+            GapleAutoTapService.drag(cTx, cTy, predictedDropPt.first, predictedDropPt.second, effectiveDragMs)
         }
         lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] slots=0 fallback=$fallbackTapOk"
         updateStatus("[$sourceTag] Kirim [${card.a}|${card.b}] ke meja...")
-        lastActedAt = System.currentTimeMillis()
+        lastActedAt = if (fallbackTapOk) System.currentTimeMillis() else System.currentTimeMillis() - 900L
         if (fallbackTapOk) captureAndSyncAfterMove(180L)
     }
 
@@ -2332,17 +2480,27 @@ class GapleScreenService : Service() {
         if (slots.size == 1) return slots[0]
         return when (targetEnd) {
             "top" -> {
-                val anchor = state.topEndPos
+                val anchor = state.topDropPos ?: state.topEndPos
+                val tip = state.topEndPos
                 if (anchor != null) {
-                    slots.minByOrNull { hypot((it.centerX() - anchor.first).toDouble(), (it.centerY() - anchor.second).toDouble()) } ?: slots.first()
+                    slots.minByOrNull { r ->
+                        val dDrop = hypot((r.centerX() - anchor.first).toDouble(), (r.centerY() - anchor.second).toDouble())
+                        val dTip = if (tip != null) hypot((r.centerX() - tip.first).toDouble(), (r.centerY() - tip.second).toDouble()) else dDrop
+                        dDrop * 0.72 + dTip * 0.28
+                    } ?: slots.first()
                 } else {
                     slots.minByOrNull { it.centerY() } ?: slots.first()
                 }
             }
             "bottom" -> {
-                val anchor = state.bottomEndPos
+                val anchor = state.bottomDropPos ?: state.bottomEndPos
+                val tip = state.bottomEndPos
                 if (anchor != null) {
-                    slots.minByOrNull { hypot((it.centerX() - anchor.first).toDouble(), (it.centerY() - anchor.second).toDouble()) } ?: slots.last()
+                    slots.minByOrNull { r ->
+                        val dDrop = hypot((r.centerX() - anchor.first).toDouble(), (r.centerY() - anchor.second).toDouble())
+                        val dTip = if (tip != null) hypot((r.centerX() - tip.first).toDouble(), (r.centerY() - tip.second).toDouble()) else dDrop
+                        dDrop * 0.72 + dTip * 0.28
+                    } ?: slots.last()
                 } else {
                     slots.maxByOrNull { it.centerY() } ?: slots.last()
                 }
@@ -2371,16 +2529,154 @@ class GapleScreenService : Service() {
             }
         }
 
-        // Local fast fallback heuristic: dump doubles & heaviest pips first, favor matching remaining hand
-        val best = candidates.maxByOrNull { card ->
-            val isDbl = if (card.a == card.b) 450 else 0
-            val pipSum = (card.a + card.b) * 30
-            val follow = state.hand.count { other ->
-                other !== card && (other.a == card.a || other.b == card.a || other.a == card.b || other.b == card.b)
-            } * 180
-            isDbl + pipSum + follow
-        } ?: candidates[0]
-        return Triple(best, "auto", false)
+        // Smart local fallback heuristic (only used when server bestMove is unavailable/stale):
+        // Follows all 6 team rules using cached opponentEmptyPips, teamHands, and oppEstimatedCount when available.
+        val oppEmpty = mutableSetOf<Int>()
+        val emptyArr = latestDecisionJson?.optJSONArray("opponentEmptyPips")
+        if (emptyArr != null) {
+            for (i in 0 until emptyArr.length()) {
+                val p = emptyArr.optInt(i, -1)
+                if (p in 0..6) oppEmpty.add(p)
+            }
+        }
+        val mateHands = mutableListOf<List<Pair<Int, Int>>>()
+        val teamObj = latestDecisionJson?.optJSONObject("teamHands")
+        if (teamObj != null) {
+            for (s in listOf("p1", "p2", "p3")) {
+                if (s == slot) continue
+                val arr = teamObj.optJSONArray(s) ?: continue
+                if (arr.length() == 0) continue
+                val list = mutableListOf<Pair<Int, Int>>()
+                for (i in 0 until arr.length()) {
+                    val code = arr.optString(i, "")
+                    if (code.length == 3 && code[1] == '-') {
+                        val a = code[0] - '0'
+                        val b = code[2] - '0'
+                        if (a in 0..6 && b in 0..6) list.add(a to b)
+                    }
+                }
+                if (list.isNotEmpty()) mateHands.add(list)
+            }
+        }
+        val oppEst = if (latestDecisionJson != null && latestDecisionJson.has("oppEstimatedCount") && !latestDecisionJson.isNull("oppEstimatedCount")) {
+            latestDecisionJson.optInt("oppEstimatedCount", -1)
+        } else -1
+
+        val topE = state.topEndPip
+        val botE = state.bottomEndPip
+        val knownEnds = topE != null && botE != null
+
+        var bestTile = candidates[0]
+        var bestEnd = "auto"
+        var bestScore = Int.MIN_VALUE
+
+        for (card in candidates) {
+            val remHand = state.hand.filter { it !== card }
+            val endOpts = mutableListOf<Triple<String, Int?, Pair<Int, Int>?>>()
+            if (!knownEnds) {
+                endOpts.add(Triple("auto", null, card.a to card.b))
+            } else {
+                val fitsTop = card.a == topE || card.b == topE
+                val fitsBot = card.a == botE || card.b == botE
+                if (fitsTop) {
+                    val nextTop = if (card.a == topE) card.b else card.a
+                    endOpts.add(Triple("top", topE, nextTop to botE!!))
+                }
+                if (fitsBot && (topE != botE || !fitsTop)) {
+                    val nextBot = if (card.a == botE) card.b else card.a
+                    endOpts.add(Triple("bottom", botE, topE!! to nextBot))
+                }
+                if (endOpts.isEmpty()) endOpts.add(Triple("auto", null, null))
+            }
+
+            for ((endTag, closedPip, nextEnds) in endOpts) {
+                var sc = 0
+                if (state.hand.size == 1) sc += 100_000
+                if (card.a == card.b) sc += 420 + card.a * 30
+                sc += (card.a + card.b) * 24
+
+                if (nextEnds != null) {
+                    val e1 = nextEnds.first
+                    val e2 = nextEnds.second
+                    val exposed = if (endTag == "top") e1 else if (endTag == "bottom") e2 else e1
+                    val e1Dead = e1 in oppEmpty
+                    val e2Dead = e2 in oppEmpty
+                    val bothDead = e1Dead && e2Dead
+
+                    // Rule #2 counts: pip abundant in own hand + teammates
+                    val myExposedCnt = remHand.count { it.a == exposed || it.b == exposed }
+                    val mateExposedCnt = mateHands.sumOf { mh -> mh.count { it.first == exposed || it.second == exposed } }
+                    val teamExposedCnt = myExposedCnt + mateExposedCnt
+                    val closedCnt = if (closedPip != null) {
+                        remHand.count { it.a == closedPip || it.b == closedPip } +
+                            mateHands.sumOf { mh -> mh.count { it.first == closedPip || it.second == closedPip } }
+                    } else 0
+                    val isThinTwinVsDominant = e1 == e2 && teamExposedCnt <= 1 && closedPip != null && closedPip != e1 && closedCnt >= 3
+                    val isDomTwin = e1 == e2 && teamExposedCnt >= 3 && (closedPip == null || teamExposedCnt >= closedCnt + 2)
+
+                    // Rule #1 & #6: Keep opponent-empty ends locked, never break dead end into live pip
+                    if (bothDead) {
+                        if (isThinTwinVsDominant && state.hand.size >= 2) {
+                            sc += 8_000
+                        } else {
+                            sc += 30_000
+                            if (oppEst in 1..2) sc += 26_000
+                        }
+                    } else if (closedPip != null && closedPip in oppEmpty && exposed !in oppEmpty) {
+                        if (isDomTwin) {
+                            sc += 28_000
+                        } else {
+                            sc -= if (topE in oppEmpty && botE in oppEmpty) 32_000 else 22_000
+                        }
+                    } else if (e1Dead || e2Dead) {
+                        sc += 9_000
+                        if (oppEst in 1..2) sc += 8_000
+                    } else if (oppEst == 1) {
+                        sc -= 20_000
+                    } else if (oppEst == 2) {
+                        sc -= 10_000
+                    }
+
+                    sc += teamExposedCnt * 1_100
+                    if (isDomTwin) sc += 16_000
+
+                    // Rule #3 & #4: Protect teammates (especially 1-2 cards left) & avoid locking team while freeing opp
+                    if (mateHands.isNotEmpty()) {
+                        var mateCanPlayAny = false
+                        for (mh in mateHands) {
+                            val canBefore = knownEnds && mh.any { it.first == topE || it.second == topE || it.first == botE || it.second == botE }
+                            val canAfter = mh.any { it.first == e1 || it.second == e1 || it.first == e2 || it.second == e2 }
+                            if (canAfter) {
+                                mateCanPlayAny = true
+                                if (mh.size == 1) sc += 52_000
+                                else if (mh.size == 2) sc += 14_000
+                            } else if (canBefore && state.hand.size > 1) {
+                                if (mh.size == 1) sc -= 65_000
+                                else if (mh.size == 2) sc -= 24_000
+                            }
+                        }
+                        if (!mateCanPlayAny && !bothDead && state.hand.size > 1) {
+                            sc -= 16_000
+                        }
+                    }
+
+                    // Rule #5: Sequence own 2-card endgame so last card stays playable
+                    val selfFollow = remHand.count { it.a == e1 || it.b == e1 || it.a == e2 || it.b == e2 }
+                    if (state.hand.size == 2 && remHand.size == 1) {
+                        sc += if (selfFollow >= 1) 24_000 else -26_000
+                    } else {
+                        sc += selfFollow * 340
+                    }
+                }
+
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestTile = card
+                    bestEnd = endTag
+                }
+            }
+        }
+        return Triple(bestTile, bestEnd, false)
     }
 
     private fun postStateAndRefreshDecision(
