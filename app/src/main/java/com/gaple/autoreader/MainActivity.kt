@@ -2513,7 +2513,8 @@ class GapleScreenService : Service() {
         val candidates = state.hand.filter { it.playable }.ifEmpty { state.hand }
         if (candidates.isEmpty()) return null
 
-        val dec = latestDecisionJson?.optJSONObject("bestMove")
+        val decSnap = latestDecisionJson
+        val dec = decSnap?.optJSONObject("bestMove")
         if (dec != null) {
             val recTile = dec.optString("tile", "")
             val recEnd = dec.optString("targetEnd", "auto")
@@ -2532,7 +2533,7 @@ class GapleScreenService : Service() {
         // Smart local fallback heuristic (only used when server bestMove is unavailable/stale):
         // Follows all 6 team rules using cached opponentEmptyPips, teamHands, and oppEstimatedCount when available.
         val oppEmpty = mutableSetOf<Int>()
-        val emptyArr = latestDecisionJson?.optJSONArray("opponentEmptyPips")
+        val emptyArr = decSnap?.optJSONArray("opponentEmptyPips")
         if (emptyArr != null) {
             for (i in 0 until emptyArr.length()) {
                 val p = emptyArr.optInt(i, -1)
@@ -2540,7 +2541,7 @@ class GapleScreenService : Service() {
             }
         }
         val mateHands = mutableListOf<List<Pair<Int, Int>>>()
-        val teamObj = latestDecisionJson?.optJSONObject("teamHands")
+        val teamObj = decSnap?.optJSONObject("teamHands")
         if (teamObj != null) {
             for (s in listOf("p1", "p2", "p3")) {
                 if (s == slot) continue
@@ -2558,8 +2559,8 @@ class GapleScreenService : Service() {
                 if (list.isNotEmpty()) mateHands.add(list)
             }
         }
-        val oppEst = if (latestDecisionJson != null && latestDecisionJson.has("oppEstimatedCount") && !latestDecisionJson.isNull("oppEstimatedCount")) {
-            latestDecisionJson.optInt("oppEstimatedCount", -1)
+        val oppEst = if (decSnap != null && decSnap.has("oppEstimatedCount") && !decSnap.isNull("oppEstimatedCount")) {
+            decSnap.optInt("oppEstimatedCount", -1)
         } else -1
 
         val topE = state.topEndPip
@@ -2626,7 +2627,7 @@ class GapleScreenService : Service() {
                         if (isDomTwin) {
                             sc += 28_000
                         } else {
-                            sc -= if (topE in oppEmpty && botE in oppEmpty) 32_000 else 22_000
+                            sc -= if (topE != null && topE in oppEmpty && botE != null && botE in oppEmpty) 32_000 else 22_000
                         }
                     } else if (e1Dead || e2Dead) {
                         sc += 9_000
