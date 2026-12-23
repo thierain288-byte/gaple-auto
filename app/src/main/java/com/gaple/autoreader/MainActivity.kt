@@ -2259,49 +2259,150 @@ class GapleScreenService : Service() {
                 toTapPoint((bmpW * 0.50f).toInt(), (bmpH * 0.46f).toInt(), bmpW, bmpH)
         }
 
-        // On retry attempts (after a drag failed to move the card), alternate cleanly to TAP 2X so it never loops stuck drags
-        val useDragNow = dragModeEnabled && attemptNum % 2 == 0
-        val effectiveDragMs = if (attemptNum >= 2) (dragDurationMs + 160L).coerceAtMost(720L) else dragDurationMs
+        // EXACT VIDEO FLOW (default when dragModeEnabled=true):
+        // 1. Only pick bright playable cards (already filtered in chooseBestMove)
+        // 2. Tap card ONCE to reveal the single blue box on the chain end (never throw yet!)
+        // 3. If blue box is on the wrong end (e.g. bottom instead of top), tap the blue box to TOGGLE it to the other end & re-check
+        // 4. Only AFTER blue box sits at the target end, swipe the selected card straight UPWARD to throw it!
+        //    (The game itself glides & auto-rotates the card into that blue box.)
+        if (dragModeEnabled) {
+            var activeBlueSlots = existingSlots
+            var sBmpW = bmpW
+            var sBmpH = bmpH
 
-        if (useDragNow) {
-            // MODE GESER: Direct grab-and-glide drag from card to blue slot / obstacle-free open-end target
-            val directTarget = if (existingSlots.isNotEmpty()) {
-                val ps = pickBlueSlot(existingSlots, freshState, resolvedTargetEnd)
-                toTapPoint(ps.centerX(), ps.centerY(), bmpW, bmpH)
-            } else {
-                predictedDropPt
-            }
-
-            showTapMarker(directTarget.first, directTarget.second, "#CC00E5FF")
-            updateStatus("Mode Geser [${card.a}|${card.b}] → $resolvedTargetEnd ($sourceTag)...")
-            val dragOk = GapleAutoTapService.drag(cTx, cTy, directTarget.first, directTarget.second, effectiveDragMs)
-
-            try { Thread.sleep(210L) } catch (_: InterruptedException) { return }
-            if (!isRunning.get()) return
-
-            val afterBmp = captureFrameBitmap()
-            var afterW = bmpW
-            var afterH = bmpH
-            var afterState: GapleFrameState? = null
-            var blueAfter: List<Rect> = emptyList()
-            if (afterBmp != null) {
-                afterW = afterBmp.width
-                afterH = afterBmp.height
-                try {
-                    val st = LocalGapleReader.analyze(afterBmp)
-                    afterState = st
-                    if (st.isMyTurn && st.hand.size >= freshState.hand.size) {
-                        blueAfter = LocalGapleReader.detectBlueSlots(afterBmp, freshHandTopY)
+            // Step 2: If no blue box is visible yet, tap the chosen card ONCE to pop it up & show the blue box
+            if (activeBlueSlots.isEmpty()) {
+                updateStatus("[$sourceTag] Pilih [${card.a}|${card.b}] → tunggu kotak biru...")
+                val tapCardOk = GapleAutoTapService.tap(cTx, cTy, 110L)
+                if (!tapCardOk) {
+                    lastTapDebug = "TapKartu GAGAL (${GapleAutoTapService.lastError})"
+                    updateStatus("Pilih kartu gagal: ${GapleAutoTapService.lastError}")
+                    lastActedAt = System.currentTimeMillis() - 900L
+                    return
+                }
+                for (wMs in listOf(190L, 180L, 180L)) {
+                    try { Thread.sleep(wMs) } catch (_: InterruptedException) { return }
+                    if (!isRunning.get()) return
+                    val sb = captureFrameBitmap() ?: continue
+                    sBmpW = sb.width
+                    sBmpH = sb.height
+                    val (stCheck, foundSlots) = try {
+                        val st = LocalGapleReader.analyze(sb)
+                        val slots = LocalGapleReader.detectBlueSlots(sb, freshHandTopY)
+                        st to slots
+                    } finally {
+                        sb.recycle()
                     }
-                } finally {
-                    afterBmp.recycle()
+                    if (!stCheck.isMyTurn || stCheck.hand.size < freshState.hand.size) {
+                        turnRetryCount = 0
+                        lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Masuk otomatis!"
+                        lastActedAt = System.currentTimeMillis()
+                        pushStateAsync(stCheck)
+                        return
+                    }
+                    if (foundSlots.isNotEmpty()) {
+                        activeBlueSlots = foundSlots
+                        break
+                    }
                 }
             }
 
+            // Step 3: Verify which end the single blue box sits on; tap it to TOGGLE to the other end if needed!
+            if (activeBlueSlots.isNotEmpty() && (resolvedTargetEnd == "top" || resolvedTargetEnd == "bottom")) {
+                var targetSlot = activeBlueSlots.first()
+                var curSide = blueSlotSide(targetSlot, freshState, sBmpH)
+                if (activeBlueSlots.size >= 2) {
+                    // Rare skin showing 2 blue boxes simultaneously: pick the one matching target end
+                    targetSlot = pickBlueSlot(activeBlueSlots, freshState, resolvedTargetEnd)
+                    curSide = resolvedTargetEnd
+                } else if (curSide != resolvedTargetEnd && freshState.tableTiles.isNotEmpty() && fitsTopFresh && fitsBotFresh) {
+                    // Exactly as in video: for a dual-end card (e.g. 2-6 on 6/6), touching the single blue box
+                    // MOVES it to the other end (does NOT throw!).
+                    val (bTx, bTy) = toTapPoint(targetSlot.centerX(), targetSlot.centerY(), sBmpW, sBmpH)
+                    showTapMarker(bTx, bTy, "#CC00E5FF")
+                    updateStatus("[$sourceTag] Pindah kotak biru ke ujung $resolvedTargetEnd...")
+                    val toggleOk = GapleAutoTapService.tap(bTx, bTy, 110L)
+                    if (toggleOk) {
+                        for (wMs in listOf(180L, 170L, 170L)) {
+                            try { Thread.sleep(wMs) } catch (_: InterruptedException) { return }
+                            if (!isRunning.get()) return
+                            val tb = captureFrameBitmap() ?: continue
+                            val tW = tb.width
+                            val tH = tb.height
+                            val (tSt, tSlots) = try {
+                                val st = LocalGapleReader.analyze(tb)
+                                val sl = LocalGapleReader.detectBlueSlots(tb, freshHandTopY)
+                                st to sl
+                            } finally {
+                                tb.recycle()
+                            }
+                            if (!tSt.isMyTurn || tSt.hand.size < freshState.hand.size) {
+                                turnRetryCount = 0
+                                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] PindahSlot->Masuk"
+                                lastActedAt = System.currentTimeMillis()
+                                pushStateAsync(tSt)
+                                return
+                            }
+                            if (tSlots.isNotEmpty()) {
+                                sBmpW = tW
+                                sBmpH = tH
+                                activeBlueSlots = tSlots
+                                targetSlot = tSlots.first()
+                                curSide = blueSlotSide(targetSlot, freshState, sBmpH)
+                                break
+                            }
+                        }
+                    }
+                    // If the blue box is STILL on the wrong end on attempt 0, abort before swiping upward
+                    // so we never throw a dual-end card onto the wrong end.
+                    if (curSide != resolvedTargetEnd && attemptNum == 0) {
+                        lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Slot belum pindah ($curSide!=$resolvedTargetEnd)"
+                        updateStatus("[$sourceTag] Kotak biru belum pindah ke $resolvedTargetEnd, coba ulang...")
+                        lastActedAt = System.currentTimeMillis() - 950L
+                        return
+                    }
+                }
+                val markerPt = toTapPoint(targetSlot.centerX(), targetSlot.centerY(), sBmpW, sBmpH)
+                showTapMarker(markerPt.first, markerPt.second, "#CC00E5FF")
+            }
+
+            // Re-locate card vertical center if it popped upward when selected (as seen in video 00:01-00:04)
+            var swipeStartX = cTx
+            var swipeStartY = cTy
+            val preSwipeBmp = captureFrameBitmap()
+            if (preSwipeBmp != null) {
+                val pW = preSwipeBmp.width
+                val pH = preSwipeBmp.height
+                val preSt = try { LocalGapleReader.analyze(preSwipeBmp) } finally { preSwipeBmp.recycle() }
+                val raisedCard = preSt.hand.firstOrNull { it.code == card.code }
+                if (raisedCard != null) {
+                    val rp = toTapPoint(raisedCard.rect.centerX(), raisedCard.rect.centerY(), pW, pH)
+                    swipeStartX = rp.first
+                    swipeStartY = rp.second
+                }
+            }
+
+            // Step 4 & 5: Swipe selected card straight UPWARD to throw (game glides & rotates card onto blue box!)
+            val swipeDist = realDisplayH.toFloat() * (if (attemptNum >= 1) 0.25f else 0.19f)
+            val swipeEndY = (swipeStartY - swipeDist).coerceAtLeast(realDisplayH.toFloat() * 0.42f)
+            val swipeDur = (if (attemptNum >= 1) dragDurationMs + 100L else dragDurationMs.coerceAtMost(280L)).coerceIn(160L, 480L)
+
+            updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] ke atas → $resolvedTargetEnd...")
+            showTapMarker(swipeStartX, swipeEndY, "#CC22C55E")
+            val swipeOk = GapleAutoTapService.drag(swipeStartX, swipeStartY, swipeStartX, swipeEndY, swipeDur)
+
+            try { Thread.sleep(260L) } catch (_: InterruptedException) { return }
+            if (!isRunning.get()) return
+
+            val afterBmp = captureFrameBitmap()
+            val afterState = if (afterBmp != null) {
+                try { LocalGapleReader.analyze(afterBmp) } finally { afterBmp.recycle() }
+            } else null
+
             if (afterState == null || !afterState.isMyTurn || afterState.hand.size < freshState.hand.size) {
                 turnRetryCount = 0
-                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] GESER->$resolvedTargetEnd ($dragOk)"
-                updateStatus("[$sourceTag] Geser [${card.a}|${card.b}] masuk meja!")
+                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] VIDEO->$resolvedTargetEnd (ok=$swipeOk)"
+                updateStatus("[$sourceTag] [${card.a}|${card.b}] meluncur ke ujung $resolvedTargetEnd!")
                 lastActedAt = System.currentTimeMillis()
                 if (afterState != null) {
                     pushStateAsync(afterState)
@@ -2311,72 +2412,28 @@ class GapleScreenService : Service() {
                 return
             }
 
-            // Recovery 1: If dragging lit up blue slot(s), snap card into chosen blue slot & verify it entered
-            if (blueAfter.isNotEmpty()) {
-                val ps = pickBlueSlot(blueAfter, freshState, resolvedTargetEnd)
-                val (sTx, sTy) = toTapPoint(ps.centerX(), ps.centerY(), afterW, afterH)
-                showTapMarker(sTx, sTy, "#CC00E5FF")
-                val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
-                lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+SlotTap=$tapSlotOk"
-                updateStatus("[$sourceTag] Kartu [${card.a}|${card.b}] → slot biru ($resolvedTargetEnd)!")
-                if (tapSlotOk) {
-                    try { Thread.sleep(190L) } catch (_: InterruptedException) { return }
-                    val vBmp = captureFrameBitmap()
-                    val vState = if (vBmp != null) {
-                        try { LocalGapleReader.analyze(vBmp) } finally { vBmp.recycle() }
-                    } else null
-                    if (vState == null || !vState.isMyTurn || vState.hand.size < freshState.hand.size) {
-                        turnRetryCount = 0
-                        lastActedAt = System.currentTimeMillis()
-                        if (vState != null) pushStateAsync(vState)
-                        return
-                    }
+            // Single taller upward swipe retry if card stayed in hand (still respects blue box already positioned!)
+            val retryEndY = (swipeStartY - realDisplayH.toFloat() * 0.28f).coerceAtLeast(realDisplayH.toFloat() * 0.36f)
+            val retryOk = GapleAutoTapService.drag(swipeStartX, swipeStartY, swipeStartX, retryEndY, 260L)
+            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] VIDEO-Ulang=$retryOk ($resolvedTargetEnd)"
+            if (retryOk) {
+                try { Thread.sleep(220L) } catch (_: InterruptedException) { return }
+                val vBmp = captureFrameBitmap()
+                val vState = if (vBmp != null) {
+                    try { LocalGapleReader.analyze(vBmp) } finally { vBmp.recycle() }
+                } else null
+                if (vState == null || !vState.isMyTurn || vState.hand.size < freshState.hand.size) {
+                    turnRetryCount = 0
+                    lastActedAt = System.currentTimeMillis()
+                    if (vState != null) pushStateAsync(vState)
+                    return
                 }
             }
-
-            // Recovery 2: Tap card to reveal blue slots -> tap chosen blue slot
-            val tapRecOk = GapleAutoTapService.tap(cTx, cTy, 115L)
-            if (tapRecOk) {
-                var recSlots: List<Rect> = emptyList()
-                var rW = bmpW
-                var rH = bmpH
-                for (wMs in listOf(180L, 180L)) {
-                    try { Thread.sleep(wMs) } catch (_: InterruptedException) { return }
-                    if (!isRunning.get()) return
-                    val rb = captureFrameBitmap() ?: continue
-                    rW = rb.width
-                    rH = rb.height
-                    recSlots = try {
-                        LocalGapleReader.detectBlueSlots(rb, freshHandTopY)
-                    } finally {
-                        rb.recycle()
-                    }
-                    if (recSlots.isNotEmpty()) break
-                }
-                if (recSlots.isNotEmpty()) {
-                    val ps = pickBlueSlot(recSlots, freshState, resolvedTargetEnd)
-                    val (sTx, sTy) = toTapPoint(ps.centerX(), ps.centerY(), rW, rH)
-                    showTapMarker(sTx, sTy, "#CC00E5FF")
-                    val tapSlotOk = GapleAutoTapService.tap(sTx, sTy, 115L)
-                    lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser+T2=$tapSlotOk"
-                    updateStatus("[$sourceTag] Masuk [${card.a}|${card.b}] ($resolvedTargetEnd)!")
-                    if (tapSlotOk) {
-                        turnRetryCount = 0
-                        lastActedAt = System.currentTimeMillis()
-                        captureAndSyncAfterMove(170L)
-                        return
-                    }
-                }
-            }
-
-            val errTag = GapleAutoTapService.lastError.ifBlank { "ulang-otomatis" }
-            lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] Geser=$dragOk ($errTag)"
-            // Allow swift retry in ~450ms instead of stalling 2.4s!
             lastActedAt = System.currentTimeMillis() - 900L
             return
         }
 
-        // MODE TAP 2X: Tap card to show blue slot(s) -> Tap chosen blue slot
+        // MODE TAP 2X (CADANGAN): Tap card to show blue slot(s) -> Tap chosen blue slot
         updateStatus("Auto-Tap [${card.a}|${card.b}] ($resolvedTargetEnd)...")
         val tap1Ok = GapleAutoTapService.tap(cTx, cTy, 115L)
         if (!tap1Ok) {
@@ -2440,7 +2497,7 @@ class GapleScreenService : Service() {
         val fallbackTapOk = if (freshState.tableTiles.isEmpty()) {
             GapleAutoTapService.tap(predictedDropPt.first, predictedDropPt.second, 115L)
         } else {
-            GapleAutoTapService.drag(cTx, cTy, predictedDropPt.first, predictedDropPt.second, effectiveDragMs)
+            GapleAutoTapService.drag(cTx, cTy, cTx, (cTy - realDisplayH.toFloat() * 0.20f).coerceAtLeast(realDisplayH.toFloat() * 0.40f), dragDurationMs.coerceIn(160L, 480L))
         }
         lastTapDebug = "[$sourceTag] [${card.a}|${card.b}] slots=0 fallback=$fallbackTapOk"
         updateStatus("[$sourceTag] Kirim [${card.a}|${card.b}] ke meja...")
@@ -2474,6 +2531,25 @@ class GapleScreenService : Service() {
             bmp.recycle()
         }
         pushStateAsync(st)
+    }
+
+    private fun blueSlotSide(slotRect: Rect, state: GapleFrameState, bmpH: Int): String {
+        val topAnchor = state.topDropPos ?: state.topEndPos
+        val topTip = state.topEndPos
+        val botAnchor = state.bottomDropPos ?: state.bottomEndPos
+        val botTip = state.bottomEndPos
+        if (topAnchor != null && botAnchor != null) {
+            val dTopDrop = hypot((slotRect.centerX() - topAnchor.first).toDouble(), (slotRect.centerY() - topAnchor.second).toDouble())
+            val dTopTip = if (topTip != null) hypot((slotRect.centerX() - topTip.first).toDouble(), (slotRect.centerY() - topTip.second).toDouble()) else dTopDrop
+            val dBotDrop = hypot((slotRect.centerX() - botAnchor.first).toDouble(), (slotRect.centerY() - botAnchor.second).toDouble())
+            val dBotTip = if (botTip != null) hypot((slotRect.centerX() - botTip.first).toDouble(), (slotRect.centerY() - botTip.second).toDouble()) else dBotDrop
+            return if (dTopDrop * 0.72 + dTopTip * 0.28 <= dBotDrop * 0.72 + dBotTip * 0.28) "top" else "bottom"
+        }
+        val midY = when {
+            topTip != null && botTip != null -> (topTip.second + botTip.second) / 2
+            else -> (bmpH * 0.43f).toInt()
+        }
+        return if (slotRect.centerY() <= midY) "top" else "bottom"
     }
 
     private fun pickBlueSlot(slots: List<Rect>, state: GapleFrameState, targetEnd: String): Rect {
@@ -2614,9 +2690,17 @@ class GapleScreenService : Service() {
                     } else 0
                     val isThinTwinVsDominant = e1 == e2 && teamExposedCnt <= 1 && closedPip != null && closedPip != e1 && closedCnt >= 3
                     val isDomTwin = e1 == e2 && teamExposedCnt >= 3 && (closedPip == null || teamExposedCnt >= closedCnt + 2)
+                    val isZeroTeamTwin = e1 == e2 && teamExposedCnt == 0 && state.hand.size > 1
+                    val e1TeamRem = remHand.count { it.a == e1 || it.b == e1 } + mateHands.sumOf { mh -> mh.count { it.first == e1 || it.second == e1 } }
+                    val e2TeamRem = remHand.count { it.a == e2 || it.b == e2 } + mateHands.sumOf { mh -> mh.count { it.first == e2 || it.second == e2 } }
+                    val bothEndsEmptyInTeam = e1TeamRem == 0 && e2TeamRem == 0 && state.hand.size > 1
 
-                    // Rule #1 & #6: Keep opponent-empty ends locked, never break dead end into live pip
-                    if (bothDead) {
+                    // HARD GUARD: Never lock ends (esp. 0-0) to a number our team has 0 cards left of when another end still has team cards!
+                    if (isZeroTeamTwin && closedCnt > 0) {
+                        sc -= 120_000
+                    } else if (bothEndsEmptyInTeam && closedCnt > 0) {
+                        sc -= 95_000
+                    } else if (bothDead) {
                         if (isThinTwinVsDominant && state.hand.size >= 2) {
                             sc += 8_000
                         } else {
@@ -2624,7 +2708,7 @@ class GapleScreenService : Service() {
                             if (oppEst in 1..2) sc += 26_000
                         }
                     } else if (closedPip != null && closedPip in oppEmpty && exposed !in oppEmpty) {
-                        if (isDomTwin) {
+                        if (isDomTwin || (e1 == e2 && teamExposedCnt >= 1 && closedCnt == 0)) {
                             sc += 28_000
                         } else {
                             sc -= if (topE != null && topE in oppEmpty && botE != null && botE in oppEmpty) 32_000 else 22_000
@@ -2987,7 +3071,7 @@ class GapleScreenService : Service() {
 
                 val infoTxt = buildString {
                     appendLine("Auto-Tap (Aksesibilitas): ${if (GapleAutoTapService.isReady()) "AKTIF" else "BELUM AKTIF (buka Setelan Terbatas)"}")
-                    appendLine("Mode Sentuh: ${if (dragModeEnabled) "MODE GESER (Drag Langsung)" else "MODE TAP 2X (Ketuk Slot)"}")
+                    appendLine("Mode Sentuh: ${if (dragModeEnabled) "MODE VIDEO (Pilih → Pindah Kotak Biru → Geser Atas)" else "MODE TAP 2X (Cadangan)"}")
                     appendLine("Posisi Musuh: $posMusuhTxt")
                     appendLine("Giliran Meja: $turnTxt")
                     appendLine("Kursi Berikutnya: $nextSeatTxt")
@@ -3102,7 +3186,7 @@ class GapleScreenService : Service() {
                     }
                 })
                 btnRow.addView(Button(this).apply {
-                    text = if (dragModeEnabled) "MODE: GESER" else "MODE: TAP 2X"
+                    text = if (dragModeEnabled) "MODE: VIDEO" else "MODE: TAP 2X"
                     setBackgroundColor(Color.parseColor(if (dragModeEnabled) "#0284C7" else "#6D28D9"))
                     setTextColor(Color.WHITE)
                     textSize = 10.5f
